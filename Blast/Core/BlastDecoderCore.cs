@@ -290,8 +290,7 @@ namespace Blast.Core
 
             uint[] lengthTable = HuffmanTables.LengthTable;
             ushort[] distanceTable = HuffmanTables.DistanceTable;
-            ushort[] litPrimary = HuffmanTables.LiteralPrimaryTable;
-            ushort[] litSecondary = HuffmanTables.LiteralSecondaryTable;
+            ushort[] litDirect = HuffmanTables.LiteralDirectTable;
 
             // Hot loop: guaranteed >= 8 unread input bytes and >= MaxCopyLength free output bytes.
             // Refilling 64 bits once guarantees >= 56 bits, covering the worst-case 30-bit copy token
@@ -302,121 +301,123 @@ namespace Blast.Core
                 ref byte outBase = ref MemoryMarshal.GetReference(output);
                 ref uint lenTableRef = ref ArrayDataReferenceHelper.GetArrayDataReferenceCompat(lengthTable);
                 ref ushort distTableRef = ref ArrayDataReferenceHelper.GetArrayDataReferenceCompat(distanceTable);
-                ref ushort litPrimRef = ref ArrayDataReferenceHelper.GetArrayDataReferenceCompat(litPrimary);
-                ref ushort litSecRef = ref ArrayDataReferenceHelper.GetArrayDataReferenceCompat(litSecondary);
 
                 int fastInLimit = inLen - 8;
                 int fastOutLimit = outLen - MaxCopyLength;
 
-                while (inPos <= fastInLimit && outPos <= fastOutLimit)
+                if (!codedLiterals)
                 {
-                    // Bulk refill: pull up to 7 bytes so bitCount is in 56..63.
-                    if (bitCount < 32)
+                    // Specialised hot loop for binary literal mode (mode 0).
+                    while (inPos <= fastInLimit && outPos <= fastOutLimit)
                     {
-                        ulong nextWord = ReadUInt64LittleEndian(ref Unsafe.Add(ref inBase, inPos));
-                        bitBuf |= nextWord << bitCount;
-                        int bytesLoaded = (63 - bitCount) >> 3;
-                        inPos += bytesLoaded;
-                        bitCount += bytesLoaded << 3;
-                    }
-
-                    // Decode while at least 30 bits are buffered (enough for any single token).
-                    if ((bitBuf & 1UL) == 0UL)
-                    {
-                        if (!codedLiterals)
+                        if (bitCount < 32)
                         {
-                            byte lit = (byte)(bitBuf >> 1);
+                            ulong nextWord = ReadUInt64LittleEndian(ref Unsafe.Add(ref inBase, inPos));
+                            bitBuf |= nextWord << bitCount;
+                            int bytesLoaded = (63 - bitCount) >> 3;
+                            inPos += bytesLoaded;
+                            bitCount += bytesLoaded << 3;
+                        }
+
+                        if ((bitBuf & 1UL) == 0UL)
+                        {
+                            // Drain consecutive binary literals from the 56..63 buffered bits.
+                            Unsafe.Add(ref outBase, outPos++) = (byte)(bitBuf >> 1);
                             bitBuf >>= 9;
                             bitCount -= 9;
-                            Unsafe.Add(ref outBase, outPos++) = lit;
-                            if (streamOutCount < MaxWindow)
+
+                            while ((bitBuf & 1UL) == 0UL && bitCount >= 9 && outPos <= fastOutLimit)
                             {
-                                streamOutCount++;
-                            }
-                        }
-                        else
-                        {
-                            ulong shifted = bitBuf >> 1;
-                            ushort entry = Unsafe.Add(ref litPrimRef, (int)(shifted & HuffmanTables.LiteralPrimaryMask));
-                            if ((entry & HuffmanTables.LiteralEscapeFlag) != 0)
-                            {
-                                int secOffset = entry & ~HuffmanTables.LiteralEscapeFlag;
-                                entry = Unsafe.Add(ref litSecRef, secOffset + (int)((shifted >> HuffmanTables.LiteralPrimaryBits) & HuffmanTables.LiteralSecondaryMask));
+                                Unsafe.Add(ref outBase, outPos++) = (byte)(bitBuf >> 1);
+                                bitBuf >>= 9;
+                                bitCount -= 9;
                             }
 
+                            if (streamOutCount < MaxWindow)
+                            {
+                                int updated = _streamOutputCount + (outPos - streamOutStart);
+                                streamOutCount = updated < MaxWindow ? updated : MaxWindow;
+                            }
+
+                            continue;
+                        }
+
+                        if (DecodeHotCopy(
+                            output,
+                            ref outBase,
+                            ref lenTableRef,
+                            ref distTableRef,
+                            ref bitBuf,
+                            ref bitCount,
+                            ref inPos,
+                            ref outPos,
+                            ref streamOutCount,
+                            streamOutStart,
+                            dictBits,
+                            dictMask,
+                            out DecodeStatus exitStatus))
+                        {
+                            return exitStatus;
+                        }
+                    }
+                }
+                else
+                {
+                    // Specialised hot loop for ASCII coded literal mode (mode 1).
+                    ref ushort litDirectRef = ref ArrayDataReferenceHelper.GetArrayDataReferenceCompat(litDirect);
+                    while (inPos <= fastInLimit && outPos <= fastOutLimit)
+                    {
+                        if (bitCount < 32)
+                        {
+                            ulong nextWord = ReadUInt64LittleEndian(ref Unsafe.Add(ref inBase, inPos));
+                            bitBuf |= nextWord << bitCount;
+                            int bytesLoaded = (63 - bitCount) >> 3;
+                            inPos += bytesLoaded;
+                            bitCount += bytesLoaded << 3;
+                        }
+
+                        if ((bitBuf & 1UL) == 0UL)
+                        {
+                            ushort entry = Unsafe.Add(ref litDirectRef, (int)((bitBuf >> 1) & HuffmanTables.LiteralDirectMask));
                             int codeLen = entry >> 8;
                             bitBuf >>= codeLen + 1;
                             bitCount -= codeLen + 1;
                             Unsafe.Add(ref outBase, outPos++) = (byte)entry;
+
+                            while ((bitBuf & 1UL) == 0UL && bitCount >= 14 && outPos <= fastOutLimit)
+                            {
+                                entry = Unsafe.Add(ref litDirectRef, (int)((bitBuf >> 1) & HuffmanTables.LiteralDirectMask));
+                                codeLen = entry >> 8;
+                                bitBuf >>= codeLen + 1;
+                                bitCount -= codeLen + 1;
+                                Unsafe.Add(ref outBase, outPos++) = (byte)entry;
+                            }
+
                             if (streamOutCount < MaxWindow)
                             {
-                                streamOutCount++;
+                                int updated = _streamOutputCount + (outPos - streamOutStart);
+                                streamOutCount = updated < MaxWindow ? updated : MaxWindow;
                             }
+
+                            continue;
                         }
 
-                        continue;
-                    }
-
-                    // Copy token or end-of-stream marker.
-                    ulong copyBits = bitBuf >> 1;
-                    uint lenEntry = Unsafe.Add(ref lenTableRef, (int)(copyBits & HuffmanTables.LengthTableMask));
-                    int lenCodeBits = (int)(lenEntry & 0x0F);
-                    int lenExtraBits = (int)((lenEntry >> 4) & 0x0F);
-                    int lenTotalBits = (int)((lenEntry >> 8) & 0xFF);
-                    int copyLength = (int)(lenEntry >> 16);
-
-                    if (lenExtraBits != 0)
-                    {
-                        copyLength += (int)((copyBits >> lenCodeBits) & ((1UL << lenExtraBits) - 1UL));
-                    }
-
-                    if (copyLength == EndOfStreamLength)
-                    {
-                        bitBuf >>= lenTotalBits + 1;
-                        bitCount -= lenTotalBits + 1;
-
-                        // Rewind whole prefetched bytes back into input and discard intra-byte padding.
-                        inPos -= bitCount >> 3;
-                        _bitBuffer = 0;
-                        _bitCount = 0;
-                        _windowPos = 0;
-                        _streamOutputCount = 0;
-                        _phase = DecoderPhase.StreamBoundary;
-                        return DecodeStatus.Done;
-                    }
-
-                    ulong distBitsView = copyBits >> lenTotalBits;
-                    ushort distEntry = Unsafe.Add(ref distTableRef, (int)(distBitsView & HuffmanTables.DistanceTableMask));
-                    int distHigh = distEntry & 0xFF;
-                    int distCodeBits = distEntry >> 8;
-
-                    int extraDistBits = copyLength == 2 ? 2 : dictBits;
-                    int extraDistMask = copyLength == 2 ? 3 : dictMask;
-                    int extraDist = (int)((distBitsView >> distCodeBits) & (uint)extraDistMask);
-                    int copyDistance = (distHigh << extraDistBits) + extraDist + 1;
-
-                    if (copyDistance > streamOutCount)
-                    {
-                        // Fault: commit all bytes decoded before this invalid token.
-                        CommitWindow(output, streamOutStart, outPos, streamOutCount);
-                        _bitBuffer = bitBuf;
-                        _bitCount = bitCount;
-                        _error = BlastErrorReason.DistanceTooFarBack;
-                        _phase = DecoderPhase.Faulted;
-                        return DecodeStatus.InvalidData;
-                    }
-
-                    int totalTokenBits = 1 + lenTotalBits + distCodeBits + extraDistBits;
-                    bitBuf >>= totalTokenBits;
-                    bitCount -= totalTokenBits;
-
-                    CopyToOutputFast(output, ref outBase, ref outPos, streamOutStart, copyDistance, copyLength);
-                    if (streamOutCount < MaxWindow)
-                    {
-                        streamOutCount += copyLength;
-                        if (streamOutCount > MaxWindow)
+                        if (DecodeHotCopy(
+                            output,
+                            ref outBase,
+                            ref lenTableRef,
+                            ref distTableRef,
+                            ref bitBuf,
+                            ref bitCount,
+                            ref inPos,
+                            ref outPos,
+                            ref streamOutCount,
+                            streamOutStart,
+                            dictBits,
+                            dictMask,
+                            out DecodeStatus exitStatus))
                         {
-                            streamOutCount = MaxWindow;
+                            return exitStatus;
                         }
                     }
                 }
@@ -501,29 +502,9 @@ namespace Blast.Core
                         }
 
                         ulong shifted = bitBuf >> 1;
-                        ushort entry = litPrimary[(int)(shifted & HuffmanTables.LiteralPrimaryMask)];
-                        int codeLen;
-                        byte lit;
-
-                        if ((entry & HuffmanTables.LiteralEscapeFlag) == 0)
-                        {
-                            codeLen = entry >> 8;
-                            lit = (byte)entry;
-                        }
-                        else
-                        {
-                            // Code length is 9..13 bits.
-                            if (availAfterFlag < 9)
-                            {
-                                CommitWindow(output, streamOutStart, outPos, streamOutCount);
-                                return HandleInsufficientBitsAtSymbolBoundary(bitBuf, bitCount, isFinalBlock);
-                            }
-
-                            int secOffset = entry & ~HuffmanTables.LiteralEscapeFlag;
-                            ushort secEntry = litSecondary[secOffset + (int)((shifted >> HuffmanTables.LiteralPrimaryBits) & HuffmanTables.LiteralSecondaryMask)];
-                            codeLen = secEntry >> 8;
-                            lit = (byte)secEntry;
-                        }
+                        ushort entry = litDirect[(int)(shifted & HuffmanTables.LiteralDirectMask)];
+                        int codeLen = entry >> 8;
+                        byte lit = (byte)entry;
 
                         if (availAfterFlag < codeLen)
                         {
@@ -682,6 +663,94 @@ namespace Blast.Core
                     }
                 }
             }
+        }
+
+        /// <summary>
+        /// Decodes a copy token or end-of-stream marker on the hot path.
+        /// Returns <c>true</c> if the token loop must exit immediately (end-of-stream or fault).
+        /// </summary>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private bool DecodeHotCopy(
+            Span<byte> output,
+            ref byte outBase,
+            ref uint lenTableRef,
+            ref ushort distTableRef,
+            ref ulong bitBuf,
+            ref int bitCount,
+            ref int inPos,
+            ref int outPos,
+            ref int streamOutCount,
+            int streamOutStart,
+            int dictBits,
+            int dictMask,
+            out DecodeStatus exitStatus)
+        {
+            ulong copyBits = bitBuf >> 1;
+            uint lenEntry = Unsafe.Add(ref lenTableRef, (int)(copyBits & HuffmanTables.LengthTableMask));
+            int lenCodeBits = (int)(lenEntry & 0x0F);
+            int lenExtraBits = (int)((lenEntry >> 4) & 0x0F);
+            int lenTotalBits = (int)((lenEntry >> 8) & 0xFF);
+            int copyLength = (int)(lenEntry >> 16);
+
+            if (lenExtraBits != 0)
+            {
+                copyLength += (int)((copyBits >> lenCodeBits) & ((1UL << lenExtraBits) - 1UL));
+            }
+
+            if (copyLength == EndOfStreamLength)
+            {
+                bitBuf >>= lenTotalBits + 1;
+                bitCount -= lenTotalBits + 1;
+
+                // Rewind whole prefetched bytes back into input and discard intra-byte padding.
+                inPos -= bitCount >> 3;
+                _bitBuffer = 0;
+                _bitCount = 0;
+                _windowPos = 0;
+                _streamOutputCount = 0;
+                _phase = DecoderPhase.StreamBoundary;
+                exitStatus = DecodeStatus.Done;
+                return true;
+            }
+
+            ulong distBitsView = copyBits >> lenTotalBits;
+            ushort distEntry = Unsafe.Add(ref distTableRef, (int)(distBitsView & HuffmanTables.DistanceTableMask));
+            int distHigh = distEntry & 0xFF;
+            int distCodeBits = distEntry >> 8;
+
+            int extraDistBits = copyLength == 2 ? 2 : dictBits;
+            int extraDistMask = copyLength == 2 ? 3 : dictMask;
+            int extraDist = (int)((distBitsView >> distCodeBits) & (uint)extraDistMask);
+            int copyDistance = (distHigh << extraDistBits) + extraDist + 1;
+
+            if (copyDistance > streamOutCount)
+            {
+                // Fault: commit all bytes decoded before this invalid token.
+                CommitWindow(output, streamOutStart, outPos, streamOutCount);
+                _bitBuffer = bitBuf;
+                _bitCount = bitCount;
+                _error = BlastErrorReason.DistanceTooFarBack;
+                _phase = DecoderPhase.Faulted;
+                exitStatus = DecodeStatus.InvalidData;
+                return true;
+            }
+
+            int totalTokenBits = 1 + lenTotalBits + distCodeBits + extraDistBits;
+            bitBuf >>= totalTokenBits;
+            bitCount -= totalTokenBits;
+
+            CopyToOutputFast(output, ref outBase, ref outPos, streamOutStart, copyDistance, copyLength);
+            if (streamOutCount < MaxWindow)
+            {
+                streamOutCount += copyLength;
+                if (streamOutCount > MaxWindow)
+                {
+                    streamOutCount = MaxWindow;
+                }
+            }
+
+            exitStatus = default;
+            return false;
         }
 
         /// <summary>

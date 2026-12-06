@@ -18,12 +18,6 @@ namespace Blast.Core
         public const int DistanceTableBits = 8;
         public const int DistanceTableMask = (1 << DistanceTableBits) - 1;
 
-        public const int LiteralPrimaryBits = 8;
-        public const int LiteralPrimaryMask = (1 << LiteralPrimaryBits) - 1;
-        public const int LiteralSecondaryBits = 5;
-        public const int LiteralSecondaryMask = (1 << LiteralSecondaryBits) - 1;
-        public const ushort LiteralEscapeFlag = 0x8000;
-
         public const int LiteralDirectBits = 13;
         public const int LiteralDirectMask = (1 << LiteralDirectBits) - 1;
 
@@ -69,20 +63,7 @@ namespace Blast.Core
         public static readonly ushort[] DistanceTable;
 
         /// <summary>
-        /// Two-level ASCII literal primary table (256 entries, 8-bit index).
-        /// If bit 15 is 0: bits 0..7 = symbol, bits 8..11 = code bit length (4..8).
-        /// If bit 15 is 1: bits 0..14 = base offset into <see cref="LiteralSecondaryTable"/>.
-        /// </summary>
-        public static readonly ushort[] LiteralPrimaryTable;
-
-        /// <summary>
-        /// Two-level ASCII literal secondary table (indexed by <c>baseOffset + ((bits &gt;&gt; 8) &amp; 0x1F)</c>).
-        /// Bits 0..7 = symbol, bits 8..15 = full code bit length (9..13).
-        /// </summary>
-        public static readonly ushort[] LiteralSecondaryTable;
-
-        /// <summary>
-        /// Direct 13-bit ASCII literal lookup table (8,192 entries) for single-lookup decoding.
+        /// Direct 13-bit ASCII literal lookup table (8,192 entries, 16 KB) for single-lookup decoding.
         /// Bits 0..7 = symbol, bits 8..15 = code bit length (4..13).
         /// </summary>
         public static readonly ushort[] LiteralDirectTable;
@@ -91,7 +72,7 @@ namespace Blast.Core
         {
             LengthTable = BuildLengthTable();
             DistanceTable = BuildDistanceTable();
-            BuildLiteralTables(out LiteralPrimaryTable, out LiteralSecondaryTable, out LiteralDirectTable);
+            LiteralDirectTable = BuildLiteralDirectTable();
         }
 
         private static byte[] ExpandLengths(byte[] compacted, int symbolCount)
@@ -211,23 +192,13 @@ namespace Blast.Core
             return table;
         }
 
-        private static void BuildLiteralTables(
-            out ushort[] primary,
-            out ushort[] secondary,
-            out ushort[] direct)
+        private static ushort[] BuildLiteralDirectTable()
         {
             byte[] lengths = ExpandLengths(LiteralBitLengths, 256);
             ComputeCanonicalStreamCodes(lengths, out ushort[] reversedCodes);
 
             int directSize = 1 << LiteralDirectBits;
-            direct = new ushort[directSize];
-
-            int primarySize = 1 << LiteralPrimaryBits;
-            primary = new ushort[primarySize];
-
-            int secondaryBlockSize = 1 << LiteralSecondaryBits;
-            bool[] needsSecondary = new bool[primarySize];
-            int secondaryPrefixCount = 0;
+            ushort[] direct = new ushort[directSize];
 
             for (int sym = 0; sym < 256; sym++)
             {
@@ -239,58 +210,9 @@ namespace Blast.Core
                 {
                     direct[idx] = packed;
                 }
-
-                if (codeLen <= LiteralPrimaryBits)
-                {
-                    int primaryStep = 1 << codeLen;
-                    for (int idx = reversedCodes[sym]; idx < primarySize; idx += primaryStep)
-                    {
-                        primary[idx] = packed;
-                    }
-                }
-                else
-                {
-                    int prefix = reversedCodes[sym] & LiteralPrimaryMask;
-                    if (!needsSecondary[prefix])
-                    {
-                        needsSecondary[prefix] = true;
-                        secondaryPrefixCount++;
-                    }
-                }
             }
 
-            secondary = new ushort[secondaryPrefixCount * secondaryBlockSize];
-            int nextOffset = 0;
-            for (int prefix = 0; prefix < primarySize; prefix++)
-            {
-                if (needsSecondary[prefix])
-                {
-                    primary[prefix] = (ushort)(LiteralEscapeFlag | nextOffset);
-                    nextOffset += secondaryBlockSize;
-                }
-            }
-
-            for (int sym = 0; sym < 256; sym++)
-            {
-                int codeLen = lengths[sym];
-                if (codeLen <= LiteralPrimaryBits)
-                {
-                    continue;
-                }
-
-                int code = reversedCodes[sym];
-                int prefix = code & LiteralPrimaryMask;
-                int baseOffset = primary[prefix] & ~LiteralEscapeFlag;
-                int suffix = code >> LiteralPrimaryBits;
-                int suffixLen = codeLen - LiteralPrimaryBits;
-                ushort packed = (ushort)(sym | (codeLen << 8));
-
-                int step = 1 << suffixLen;
-                for (int idx = suffix; idx < secondaryBlockSize; idx += step)
-                {
-                    secondary[baseOffset + idx] = packed;
-                }
-            }
+            return direct;
         }
     }
 }
