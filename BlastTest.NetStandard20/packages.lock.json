@@ -124,7 +124,7 @@
           "xunit.extensibility.core": "[2.9.3]"
         }
       },
-      "BlastDecompressor": {
+      "blast": {
         "type": "Project"
       }
     }

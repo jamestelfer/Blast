@@ -1,0 +1,19 @@
+# Release Please trigger (keyless octo-sts path).
+# Delegates to the shared chinmina release kit, pinned to the verified-actions
+# branch (third-party actions SHA-pinned and reviewed).
+name: release-please
+
+on:
+  push:
+    branches: [master]
+
+permissions: {}
+
+jobs:
+  release-please:
+    permissions:
+      contents: read # fetch release-please-config.json
+      id-token: write # octo-sts OIDC token exchange
+    uses: chinmina/.github/.github/workflows/release-please.yml@verified-actions
+    with:
+      token-source: octo-sts
