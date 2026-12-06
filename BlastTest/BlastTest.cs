@@ -2,19 +2,54 @@
 // see http://www.apache.org/licenses/LICENSE-2.0.html.
 
 using System;
-using System.IO;
-using System.Text;
 using System.Collections.Generic;
+using System.IO;
 using System.Linq;
+using System.Reflection;
+using System.Text;
+using System.Text.Json;
+using System.Text.Json.Serialization;
 using Blast;
-using Xunit;
 using Shouldly;
+using Xunit;
 
 namespace BlastTests
 {
-
     public class BlastTest
     {
+        private static readonly JsonSerializerOptions ManifestJsonOptions = new()
+        {
+            PropertyNameCaseInsensitive = true
+        };
+
+        public static IEnumerable<object[]> CorpusCases()
+        {
+            var corpusDir = GetCorpusDirectory();
+            var manifestPath = Path.Combine(corpusDir, "manifest.json");
+            var entries = JsonSerializer.Deserialize<List<CorpusManifestEntry>>(
+                File.ReadAllText(manifestPath),
+                ManifestJsonOptions);
+
+            entries.ShouldNotBeNull("Corpus manifest must deserialise to a list of entries");
+            entries.ShouldNotBeEmpty("Corpus manifest must contain at least one entry");
+
+            foreach (var entry in entries)
+            {
+                yield return new object[] { entry.Id };
+            }
+        }
+
+        private static readonly Lazy<Dictionary<string, CorpusManifestEntry>> ManifestById = new(() =>
+        {
+            var corpusDir = GetCorpusDirectory();
+            var manifestPath = Path.Combine(corpusDir, "manifest.json");
+            var entries = JsonSerializer.Deserialize<List<CorpusManifestEntry>>(
+                File.ReadAllText(manifestPath),
+                ManifestJsonOptions);
+
+            entries.ShouldNotBeNull("Corpus manifest must deserialise to a list of entries");
+            return entries.ToDictionary(e => e.Id, StringComparer.Ordinal);
+        });
 
         [Fact]
         public void basic_decompression_from_example()
@@ -62,18 +97,60 @@ namespace BlastTests
                 .ShouldBe(Encoding.ASCII.GetBytes("AIAIAIAIAIAIAAIAIAIAIAIAIA"));
         }
 
-        [Fact]
-        public void decompress_datasus_dbc_file()
+        [Theory]
+        [MemberData(nameof(CorpusCases))]
+        public void decompress_corpus_case(string caseId)
         {
-            var baseFolder = Path.Combine(GetTestFileFolder("test-data"), "real-world", "datasus");
+            var corpusDir = GetCorpusDirectory();
+            var entry = ManifestById.Value[caseId];
 
-            byte[] dbc = File.ReadAllBytes(Path.Combine(baseFolder, "STAC2401.dbc"));
-            byte[] expected = File.ReadAllBytes(Path.Combine(baseFolder, "STAC2401.dbf-body.bin"));
+            var compressedPath = Path.Combine(corpusDir, entry.Compressed);
+            File.Exists(compressedPath).ShouldBeTrue($"Compressed file '{compressedPath}' must exist");
 
-            byte[] actual = Decompress(dbc, DbcStreamOffset(dbc));
+            byte[] compressed = File.ReadAllBytes(compressedPath);
+            int offset = GetStreamOffset(compressed, entry.Container);
 
-            actual.Length.ShouldBe(expected.Length);
-            actual.SequenceEqual(expected).ShouldBeTrue("Decompressed DBF body must match the expected output");
+            if (entry.ExpectedError is not null)
+            {
+                entry.Expected.ShouldBeNull($"Error case '{entry.Id}' must not specify an expected output file");
+
+                var ex = Should.Throw<BlastException>(() => Decompress(compressed, offset));
+                ex.Message.ShouldBe(entry.ExpectedError);
+            }
+            else
+            {
+                entry.Expected.ShouldNotBeNull($"Normal case '{entry.Id}' must specify an expected output file");
+
+                var expectedPath = Path.Combine(corpusDir, entry.Expected);
+                File.Exists(expectedPath).ShouldBeTrue($"Expected output file '{expectedPath}' must exist");
+
+                byte[] expected = File.ReadAllBytes(expectedPath);
+                byte[] actual = Decompress(compressed, offset);
+
+                actual.Length.ShouldBe(expected.Length, $"Decompressed length mismatch for '{entry.Id}'");
+                AssertBytesEqual(expected, actual, entry.Id);
+            }
+        }
+
+        private static void AssertBytesEqual(byte[] expected, byte[] actual, string caseId)
+        {
+            for (int i = 0; i < expected.Length; i++)
+            {
+                if (expected[i] != actual[i])
+                {
+                    Assert.Fail($"Output mismatch for '{caseId}' at byte offset {i}: expected 0x{expected[i]:X2}, actual 0x{actual[i]:X2}.");
+                }
+            }
+        }
+
+        private static int GetStreamOffset(byte[] input, string? container)
+        {
+            return container switch
+            {
+                null => 0,
+                "dbc" => DbcStreamOffset(input),
+                _ => throw new InvalidOperationException($"Unsupported container type '{container}'.")
+            };
         }
 
         /// <summary>
@@ -95,109 +172,49 @@ namespace BlastTests
             return output.ToArray();
         }
 
-        [Theory]
-        [InlineData("test.log.blast")]
-        [InlineData("lorem-ipsum.short.txt.blast")]
-        // [InlineData("apache-license.html.blast")]
-        public void decompress_test_files(string compressedSourceFile)
+        private static string GetCorpusDirectory()
         {
-            // setup
-            var baseFolder = GetTestFileFolder();
-            string expectedOutputFile = Path.GetFileNameWithoutExtension(compressedSourceFile);
+            var assemblyDir = Path.GetDirectoryName(Assembly.GetExecutingAssembly().Location)
+                ?? throw new InvalidOperationException("Unable to determine test assembly location.");
 
-            string compressedSourceFilePath = Path.Combine(baseFolder, compressedSourceFile);
-            string expectedOutputFilePath = Path.Combine(baseFolder, expectedOutputFile);
-            string actualOutputFilePath = Path.Combine(baseFolder, ".output", expectedOutputFile);
-
-            Directory.CreateDirectory(Path.GetDirectoryName(actualOutputFilePath));
-
-            using (var input = new FileStream(compressedSourceFilePath, FileMode.Open, FileAccess.Read))
-            using (var output = new FileStream(actualOutputFilePath, FileMode.Create, FileAccess.Write))
+            var dir = new DirectoryInfo(assemblyDir);
+            while (dir is not null)
             {
-                // test
-                var b = new BlastDecoder(input, output);
-                b.Decompress();
+                var candidate = Path.Combine(dir.FullName, "test-data");
+                if (File.Exists(Path.Combine(candidate, "manifest.json")))
+                {
+                    return candidate;
+                }
 
-                output.Flush();
+                dir = dir.Parent;
             }
 
-            // assert
-            AssertFile(expectedOutputFilePath, actualOutputFilePath);
+            var cwdCandidate = Path.Combine(Environment.CurrentDirectory, "test-data");
+            if (File.Exists(Path.Combine(cwdCandidate, "manifest.json")))
+            {
+                return cwdCandidate;
+            }
+
+            throw new DirectoryNotFoundException(
+                $"Corpus directory 'test-data' with manifest.json not found relative to '{assemblyDir}' or '{Environment.CurrentDirectory}'.");
         }
 
-        [Theory]
-        [InlineData("blast.msg.cmp")]
-        [InlineData("srv.log.cmp")]
-        [InlineData("large.log.cmp")]
-        // [InlineData("apache-license.html.blast")]
-        public void decompress_protected_test_files(string compressedSourceFile)
+        private sealed class CorpusManifestEntry
         {
-            // setup
-            var baseFolder = GetTestFileFolder("protected-tests", required: false);
-            if (!Directory.Exists(baseFolder))
-            {
-                return;
-            }
+            [JsonPropertyName("id")]
+            public string Id { get; set; } = string.Empty;
 
-            string expectedOutputFile = Path.GetFileNameWithoutExtension(compressedSourceFile);
+            [JsonPropertyName("compressed")]
+            public string Compressed { get; set; } = string.Empty;
 
-            string compressedSourceFilePath = Path.Combine(baseFolder, compressedSourceFile);
-            string expectedOutputFilePath = Path.Combine(baseFolder, expectedOutputFile);
-            string actualOutputFilePath = Path.Combine(baseFolder, ".output", expectedOutputFile);
+            [JsonPropertyName("container")]
+            public string? Container { get; set; }
 
-            Directory.CreateDirectory(Path.GetDirectoryName(actualOutputFilePath));
+            [JsonPropertyName("expected")]
+            public string? Expected { get; set; }
 
-            using (var input = new FileStream(compressedSourceFilePath, FileMode.Open, FileAccess.Read))
-            using (var output = new FileStream(actualOutputFilePath, FileMode.Create, FileAccess.Write))
-            {
-                // test
-                var b = new BlastDecoder(input, output);
-                b.Decompress();
-
-                output.Flush();
-            }
-
-            // assert
-            AssertFile(expectedOutputFilePath, actualOutputFilePath);
-        }
-
-        private void AssertFile(string expectedFileResult, string actualFileResult)
-        {
-            File.Exists(expectedFileResult).ShouldBeTrue("Expected file result must exist");
-            File.Exists(actualFileResult).ShouldBeTrue("Actual file result must exist");
-
-            var exp = new FileInfo(expectedFileResult);
-            var act = new FileInfo(actualFileResult);
-
-            exp.ShouldSatisfyAllConditions(
-                () => exp.Length.ShouldBe(act.Length),
-                () => File.ReadAllText(actualFileResult).ShouldBe(File.ReadAllText(expectedFileResult))
-            );
-        }
-
-        private static string GetTestFileFolder(string folderName = "test-files", bool required = true)
-        {
-            var projDir = Directory.GetParent(System.Reflection.Assembly.GetExecutingAssembly().Location).Parent.Parent.FullName;
-            var candidate = Path.Combine(projDir, folderName);
-
-            if (!Directory.Exists(candidate))
-            {
-                candidate =
-                    Path.Combine(projDir, "..", folderName);
-            }
-
-            if (!Directory.Exists(candidate))
-            {
-                candidate =
-                    Path.Combine(Environment.CurrentDirectory, folderName);
-            }
-
-            if (required)
-            {
-                Assert.True(Directory.Exists(candidate), $"Input file location must exist relative to '{projDir}' or '{Environment.CurrentDirectory}'");
-            }
-
-            return candidate;
+            [JsonPropertyName("expectedError")]
+            public string? ExpectedError { get; set; }
         }
     }
 }

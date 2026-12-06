@@ -469,7 +469,7 @@ These points describe behaviour specific to this implementation, or easily overl
 - **Truncated streams.**
   A stream that ends without an end-of-stream marker raises "Ran out of input before completing decompression".
   This applies even when the input ends cleanly between tokens.
-  Some producers write such streams; `BlastTest/test-files/apache-license.html.blast` is one.
+  Some producers write such streams.
 - **Independent windows.**
   Each stream starts with an empty window.
   A distance can never refer to a previous stream's output.

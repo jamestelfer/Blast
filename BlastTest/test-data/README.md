@@ -27,7 +27,7 @@ Every generation step below is described in enough detail to reproduce it by han
 | `generated/` | Synthetic originals, each compressed in all six variants. |
 | `edge/` | Boundary cases: empty input, one byte, long runs, maximum distances, multiple streams. |
 | `errors/` | Malformed streams. Each has an expected error instead of an expected output. |
-| `real-world/datasus/` | One unmodified DATASUS `.dbc` file, its extracted stream, the expected output and a `LICENSE` notice. |
+| `real-world/` | Real-world compressed files (`test.log`, folded in from the legacy test suite) and `datasus/` (one unmodified DATASUS `.dbc` file, its expected output and a `LICENSE` notice). |
 | `.gitattributes` | `* -text`, so Git never normalises line endings in these files. |
 
 Compressed files are named `<original>.<mode>-<dictionary size>.blast`.
@@ -54,7 +54,7 @@ Paths are relative to this directory.
 | `mode` | `"binary"` (header byte 0 = 0), `"ascii"` (header byte 0 = 1), or `"mixed"` for multi-stream files. |
 | `dictionarySize` | 1024, 2048 or 4096 (header byte 1 = 4, 5 or 6), or `"mixed"`. For error cases it describes the stream before corruption. |
 | `streams` | Number of concatenated streams. |
-| `source` | `"generated"`, `"edge"`, `"error"` or `"datasus"`. |
+| `source` | `"generated"`, `"edge"`, `"error"`, `"datasus"` or `"legacy"`. |
 | `notes` | What the case covers and how it was built. |
 
 The variants map to header bytes as follows.
@@ -285,6 +285,12 @@ Two caveats apply:
   Applying it to the `.dbc` is an inference, not a stated licence.
 - The portal labels were quoted from search-engine snippets, because the pages blocked automated loading.
 
+### Legacy test file: `test.log`
+
+`real-world/test.log` and `real-world/test.log.blast` were folded in from the earlier `BlastTest/test-files/` suite.
+The original is a 6,932-byte Windows log file with CRLF line endings, compressed as `binary-1024`.
+Both Mark Adler's `blast.c` and `BlastDecoder` produce the exact original bytes.
+
 ## Verification
 
 Every case was checked with three independent decoders.
@@ -330,3 +336,4 @@ All 50 cases pass checks 1, 2 and 3, with these exceptions in Decoder 1:
 | `edge/multi-stream.bin` | 14,001 | `8c96afcc80eccf69b090b0edf311d18df159d42489fc391f38a0f1bee0030e56` |
 | `real-world/datasus/STAC2401.dbc` | 62,096 | `b411030223ac367e16a024b0e0233c6d8a80f877a7b493d746cd3a46c82b42ab` |
 | `real-world/datasus/STAC2401.dbf-body.bin` | 685,627 | `f7f38c4c6889b0d781859466fab63880ecc198c297f5b03d31ac3bf90388b912` |
+| `real-world/test.log` | 6,932 | `3e666321bc3f1640102b8e2fe7c7dc552d5cc3b09494d8142567406d92081f10` |

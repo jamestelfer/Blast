@@ -549,5 +549,16 @@
     "streams": 1,
     "source": "datasus",
     "notes": "DATASUS CNES establishments file (ST), Acre, January 2024, unmodified. container \"dbc\": the stream starts at offset H + 4, where H is the little-endian 16-bit DBF header length at bytes 8-9, as in read.dbc src/dbc2dbf.c. Tests compute the offset from the header; for this file H = 6689, so the stream starts at byte 6693. Expected output is the decompressed DBF body. Decoders 1 and 2 agree byte for byte."
+  },
+  {
+    "id": "real-world-test-log",
+    "compressed": "real-world/test.log.blast",
+    "expected": "real-world/test.log",
+    "expectedError": null,
+    "mode": "binary",
+    "dictionarySize": 1024,
+    "streams": 1,
+    "source": "legacy",
+    "notes": "Legacy Windows log file (6,932 bytes, CRLF line endings) folded in from BlastTest/test-files/. Verified byte-for-byte against Mark Adler's blast.c and BlastDecoder."
   }
 ]
