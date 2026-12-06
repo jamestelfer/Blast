@@ -35,6 +35,40 @@ namespace BlastTests
             actualResult.ShouldBe(expectedResult);
         }
 
+        [Fact]
+        public void single_stream_with_nonzero_padding_decompresses()
+        {
+            byte[] compressedInput = { 0x00, 0x04, 0x82, 0x24, 0x25, 0x8f, 0x80, 0xff };
+
+            Decompress(compressedInput).ShouldBe(Encoding.ASCII.GetBytes("AIAIAIAIAIAIA"));
+        }
+
+        [Fact]
+        public void multiple_streams_with_zero_padding_decompress()
+        {
+            byte[] a = { 0x00, 0x04, 0x82, 0x24, 0x25, 0x8f, 0x80, 0x7f };
+
+            Decompress(a.Concat(a).ToArray())
+                .ShouldBe(Encoding.ASCII.GetBytes("AIAIAIAIAIAIAAIAIAIAIAIAIA"));
+        }
+
+        [Fact]
+        public void nonzero_padding_does_not_corrupt_following_stream()
+        {
+            byte[] a = { 0x00, 0x04, 0x82, 0x24, 0x25, 0x8f, 0x80, 0x7f };
+            byte[] b = { 0x00, 0x04, 0x82, 0x24, 0x25, 0x8f, 0x80, 0xff };
+
+            Decompress(b.Concat(a).ToArray())
+                .ShouldBe(Encoding.ASCII.GetBytes("AIAIAIAIAIAIAAIAIAIAIAIAIA"));
+        }
+
+        private static byte[] Decompress(byte[] compressedInput)
+        {
+            var output = new MemoryStream();
+            new BlastDecoder(new MemoryStream(compressedInput, writable: false), output).Decompress();
+            return output.ToArray();
+        }
+
         [Theory]
         [InlineData("test.log.blast")]
         [InlineData("lorem-ipsum.short.txt.blast")]
