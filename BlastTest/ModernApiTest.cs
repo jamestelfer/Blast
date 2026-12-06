@@ -621,7 +621,7 @@ namespace BlastTests
             Directory.Exists(coreDir).ShouldBeTrue($"Core source directory '{coreDir}' must exist");
             nonThrowingFiles.AddRange(Directory.GetFiles(coreDir, "*.cs", SearchOption.AllDirectories));
 
-            var forbidden = new Regex(@"(throw|try|catch|finally)", RegexOptions.Compiled);
+            var forbidden = new Regex(@"\b(throw|try|catch|finally)\b", RegexOptions.Compiled);
 
             foreach (string file in nonThrowingFiles)
             {
