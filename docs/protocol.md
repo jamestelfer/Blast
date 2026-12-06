@@ -77,7 +77,7 @@ stream := header tokens end-of-stream padding
 
 After the end-of-stream marker, the remaining bits of the current byte are `padding`.
 The next stream, if any, starts at the next byte boundary.
-Padding must be zero for a following stream to decode correctly; see [Implementation behaviour](#implementation-behaviour).
+The decoder discards padding bits, whatever their value; see [Implementation behaviour](#implementation-behaviour).
 
 After each stream, the decoder checks the underlying input for more data (`Blast/Blast.cs:128`).
 If any byte remains, the decoder treats it as the start of another stream header.
@@ -247,7 +247,7 @@ No distance follows.
 On reading the marker, the decoder (`Blast/Blast.cs:164`):
 
 1. writes all buffered output to the destination stream;
-2. sets the bit count to zero, so the next read starts at a byte boundary (the padding bits stay in the bit buffer);
+2. clears the bit buffer and sets the bit count to zero, so the padding bits are discarded and the next read starts at a byte boundary;
 3. resets the output window, so a following stream cannot reference this stream's data.
 
 A truncated stream with no end-of-stream marker raises "Ran out of input before completing decompression".
@@ -430,7 +430,7 @@ procedure DecompressStream():
                 window.copy(dist, length)
     finally:
         flush all buffered output
-        bitcount = 0                          // bit buffer value is not cleared
+        bitbuffer = 0, bitcount = 0           // padding bits are discarded
 ```
 
 `bits(n)` reads an `n`-bit plain integer field, LSB first.
@@ -463,10 +463,9 @@ These points describe behaviour specific to this implementation, or easily overl
   This handles files made by concatenating separately compressed streams.
 - **Byte alignment between streams.**
   Each new stream header starts on a byte boundary.
-  `BitStream.FlushBits` resets the bit count but not the bit buffer.
-  The padding bits therefore remain and are ORed into the first header byte of the next stream.
-  With zero padding, as encoders normally write it, this has no effect.
-  Non-zero padding corrupts the next header: for example, a padding bit of `1` turns literal mode 0 into mode 1.
+  `BitStream.FlushBits` clears both the bit buffer and the bit count.
+  The padding bits are discarded and cannot affect the next header.
+  Padding is not validated: zero and non-zero padding decode identically.
 - **Truncated streams.**
   A stream that ends without an end-of-stream marker raises "Ran out of input before completing decompression".
   This applies even when the input ends cleanly between tokens.

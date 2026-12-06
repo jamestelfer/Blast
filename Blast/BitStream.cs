@@ -45,6 +45,7 @@ namespace Blast
 
         public void FlushBits()
         {
+            _bitBuffer = 0;
             _bitBufferCount = 0;
         }
     }
