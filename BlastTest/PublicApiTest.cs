@@ -7,6 +7,7 @@ using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Reflection;
+using System.Runtime.Versioning;
 using System.Text;
 using Blast;
 using Shouldly;
@@ -21,8 +22,59 @@ namespace BlastTests
             BindingFlags.Instance | BindingFlags.Static |
             BindingFlags.DeclaredOnly;
 
+        private static readonly string ExpectedTargetFramework =
+#if BLAST_NETSTANDARD20
+            ".NETStandard,Version=v2.0";
+#else
+            ".NETCoreApp,Version=v10.0";
+#endif
+
+        private static readonly string[] ExpectedExportedTypes =
+#if BLAST_NETSTANDARD20
+            new[]
+            {
+                "Blast.BlastDecoder",
+                "Blast.BlastException"
+            };
+#else
+            // net10.0 currently exposes the same surface as netstandard2.0; #26 will widen this list.
+            new[]
+            {
+                "Blast.BlastDecoder",
+                "Blast.BlastException"
+            };
+#endif
+
+        private static readonly string[] ExpectedBlastDecoderMembers =
+#if BLAST_NETSTANDARD20
+            new[]
+            {
+                "const public System.Int32 MAX_WIN = 4096",
+                "ctor public .ctor(System.IO.Stream inputStream, System.IO.Stream outputStream)",
+                "method public System.Void Decompress()"
+            };
+#else
+            // net10.0 currently exposes the same surface as netstandard2.0; #26 will add modern members here.
+            new[]
+            {
+                "const public System.Int32 MAX_WIN = 4096",
+                "ctor public .ctor(System.IO.Stream inputStream, System.IO.Stream outputStream)",
+                "method public System.Void Decompress()"
+            };
+#endif
+
         [Fact]
-        public void exported_types_are_limited_to_blast_decoder_and_blast_exception()
+        public void loaded_blast_assembly_matches_expected_target_framework()
+        {
+            var assembly = typeof(BlastDecoder).Assembly;
+            var targetFramework = assembly.GetCustomAttribute<TargetFrameworkAttribute>();
+
+            targetFramework.ShouldNotBeNull("Blast assembly must declare a TargetFrameworkAttribute");
+            targetFramework.FrameworkName.ShouldBe(ExpectedTargetFramework);
+        }
+
+        [Fact]
+        public void exported_types_match_expected_public_surface()
         {
             var assembly = typeof(BlastDecoder).Assembly;
             assembly.GetName().Name.ShouldBe("Blast");
@@ -33,11 +85,7 @@ namespace BlastTests
                 .OrderBy(n => n, StringComparer.Ordinal)
                 .ToArray();
 
-            exportedTypeNames.ShouldBe(new[]
-            {
-                "Blast.BlastDecoder",
-                "Blast.BlastException"
-            });
+            exportedTypeNames.ShouldBe(ExpectedExportedTypes);
         }
 
         [Fact]
@@ -46,12 +94,7 @@ namespace BlastTests
             AssertPublicSurface(
                 typeof(BlastDecoder),
                 expectedBaseType: typeof(object),
-                expectedMembers: new[]
-                {
-                    "const public System.Int32 MAX_WIN = 4096",
-                    "ctor public .ctor(System.IO.Stream inputStream, System.IO.Stream outputStream)",
-                    "method public System.Void Decompress()"
-                });
+                expectedMembers: ExpectedBlastDecoderMembers);
         }
 
         [Fact]

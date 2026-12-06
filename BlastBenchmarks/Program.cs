@@ -1,6 +1,8 @@
 // Copyright (c) 2012 James Telfer, released under the Apache 2.0 license:
 // see http://www.apache.org/licenses/LICENSE-2.0.html.
 
+using System.Reflection;
+using System.Runtime.Versioning;
 using BenchmarkDotNet.Configs;
 using BenchmarkDotNet.Jobs;
 using BenchmarkDotNet.Reports;
@@ -29,7 +31,12 @@ public static class Program
             ? args
             : ["--filter", "*", .. args];
 
-        var config = CreateConfig(includeDefaultJob: !hasJobArg);
+        string? blastTargetFramework = Environment.GetEnvironmentVariable("BlastTargetFramework");
+        string blastTfm = typeof(Blast.BlastDecoder).Assembly
+            .GetCustomAttribute<TargetFrameworkAttribute>()?.FrameworkName ?? "unknown";
+        Console.WriteLine($"Blast assembly target framework: {blastTfm}");
+
+        var config = CreateConfig(includeDefaultJob: !hasJobArg, blastTargetFramework);
         BenchmarkSwitcher.FromAssembly(typeof(Program).Assembly).Run(effectiveArgs, config);
     }
 
@@ -50,7 +57,7 @@ public static class Program
         return false;
     }
 
-    private static IConfig CreateConfig(bool includeDefaultJob)
+    private static IConfig CreateConfig(bool includeDefaultJob, string? blastTargetFramework)
     {
         // DefaultConfig.Instance already includes MarkdownExporter.GitHub and CsvExporter.Default.
         var config = DefaultConfig.Instance
@@ -69,7 +76,20 @@ public static class Program
                 .WithMinIterationCount(8)
                 .WithMaxIterationCount(15);
 
+            if (!string.IsNullOrEmpty(blastTargetFramework))
+            {
+                defaultJob = defaultJob.WithArguments([new MsBuildArgument($"/p:BlastTargetFramework={blastTargetFramework}")]);
+            }
+
             config = config.AddJob(defaultJob);
+        }
+        else if (!string.IsNullOrEmpty(blastTargetFramework))
+        {
+            // Apply the MSBuild property to CLI-configured jobs (such as --job short) via a mutator job.
+            config = config.AddJob(
+                Job.Default
+                    .WithArguments([new MsBuildArgument($"/p:BlastTargetFramework={blastTargetFramework}")])
+                    .AsMutator());
         }
 
         return config;

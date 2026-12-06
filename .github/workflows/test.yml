@@ -29,4 +29,16 @@ jobs:
 
     - run: dotnet restore --locked-mode
     - run: dotnet build --no-restore
-    - run: dotnet test --no-restore
+    - run: dotnet test --no-build
+    - name: Pack and verify target frameworks
+      shell: bash
+      run: |
+        set -euo pipefail
+        rm -rf artifacts/pack
+        dotnet pack Blast/Blast.csproj --configuration Release --no-restore --output artifacts/pack
+        shopt -s nullglob
+        nupkg=(artifacts/pack/*.nupkg)
+        test "${#nupkg[@]}" -eq 1
+        entries="$(zipinfo -1 "${nupkg[0]}")"
+        grep -qx 'lib/netstandard2\.0/Blast\.dll' <<< "$entries"
+        grep -qx 'lib/net10\.0/Blast\.dll' <<< "$entries"
