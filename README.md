@@ -17,6 +17,9 @@ Notes on the Blast/implode format taken from the original code are
 collated [in this repository](docs/format.md). Code comments may
 also help understanding the format. 
 
+A detailed protocol description of the format, as implemented here, is in
+[docs/protocol.md](docs/protocol.md).
+
 ## Variations
 
 I found that the files compressed in the legacy system I came into contact with

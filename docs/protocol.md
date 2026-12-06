@@ -1,0 +1,795 @@
+# Blast decompression protocol
+
+This document specifies the compressed data format accepted by `Blast.BlastDecoder`, and how the decoder processes it.
+The format is the PKWare Data Compression Library "implode" format (also called DCL or "explode" on the decompression side).
+It is not the same as the "imploding" method in PKZIP (ZIP method 6).
+
+The description follows the C# implementation in `Blast/`.
+Where it differs from Mark Adler's `blast.c` reference (`Blast/reference-code/blast.c`), the difference is called out in [Implementation behaviour](#implementation-behaviour).
+
+## Contents
+
+1. [Overview](#overview)
+2. [Bit-level conventions](#bit-level-conventions)
+3. [Container: one or more streams](#container-one-or-more-streams)
+4. [Stream header](#stream-header)
+5. [Token sequence](#token-sequence)
+6. [Literals](#literals)
+7. [Length codes](#length-codes)
+8. [Distance codes](#distance-codes)
+9. [End-of-stream marker](#end-of-stream-marker)
+10. [Copy semantics and the sliding window](#copy-semantics-and-the-sliding-window)
+11. [Huffman code construction](#huffman-code-construction)
+12. [Huffman decoding procedure](#huffman-decoding-procedure)
+13. [Decoder algorithm](#decoder-algorithm)
+14. [Errors](#errors)
+15. [Implementation behaviour](#implementation-behaviour)
+16. [Worked example](#worked-example)
+17. [Appendix A: literal code table](#appendix-a-literal-code-table)
+
+## Overview
+
+A Blast stream is an LZ77 stream with fixed, predefined Huffman codes.
+It contains no dynamic code tables, block structure or checksums.
+
+Each stream consists of:
+
+- a two-byte header, which selects literal coding mode and dictionary size;
+- a sequence of tokens, each either a literal byte or a length/distance back-reference;
+- an end-of-stream marker, which is a length token with the reserved value 519.
+
+Three fixed Huffman codes are used:
+
+| Code | Symbols | Code lengths (bits) | Used for |
+|---|---:|---|---|
+| Literal | 256 | 4–13 | Literal bytes, when the header selects coded literals |
+| Length | 16 | 2–7 | Copy length (and end of stream) |
+| Distance | 64 | 2–8 | High-order bits of the copy distance |
+
+All three codes are complete: every sufficiently long bit sequence decodes to exactly one symbol.
+
+## Bit-level conventions
+
+The decoder treats input as a stream of bits, consumed least significant bit (LSB) first within each byte.
+Bytes are consumed in order.
+
+There are two kinds of bit field, and they are read differently.
+
+**Plain integer fields** (header bytes, uncoded literals, length extra bits, distance extra bits) are read LSB first.
+The first bit read is bit 0 of the value, the second is bit 1, and so on.
+An `n`-bit field that starts on a byte boundary is therefore the low `n` bits of the byte, with no bit reversal.
+`BitStream.GetBits(n)` (`Blast/BitStream.cs:30`) implements this.
+
+**Huffman codes** are read one bit at a time, most significant bit (MSB) of the code first.
+Each bit is also inverted before it is used (see [Huffman decoding procedure](#huffman-decoding-procedure)).
+
+This document writes every Huffman code as a **stream code**: a string of `0`/`1` characters in the order the bits appear in the input.
+The leftmost character is the first bit read.
+
+## Container: one or more streams
+
+The input to `BlastDecoder.Decompress()` is one or more complete Blast streams, placed back to back.
+
+```
+input := stream { stream }
+stream := header tokens end-of-stream padding
+```
+
+After the end-of-stream marker, the remaining bits of the current byte are `padding`.
+The next stream, if any, starts at the next byte boundary.
+Padding must be zero for a following stream to decode correctly; see [Implementation behaviour](#implementation-behaviour).
+
+After each stream, the decoder checks the underlying input for more data (`Blast/Blast.cs:128`).
+If any byte remains, the decoder treats it as the start of another stream header.
+Decoding stops cleanly only when the input is exhausted exactly at a stream boundary.
+
+The PKWare library and `blast.c` handle a single stream only.
+Multi-stream support is specific to this implementation.
+
+## Stream header
+
+The header is two bytes, read as two 8-bit plain integer fields.
+Because it always starts on a byte boundary, the fields equal the raw byte values.
+
+| Offset | Size | Field | Valid values | Meaning |
+|---:|---:|---|---|---|
+| 0 | 8 bits | Literal mode | `0`, `1` | `0`: literals are stored as raw 8-bit values. `1`: literals are Huffman coded with the literal code. |
+| 1 | 8 bits | Dictionary size `k` | `4`, `5`, `6` | Number of low-order distance bits. Dictionary size is `2^(k+6)` bytes: 1024, 2048 or 4096. |
+
+The decoder validates the literal mode before reading the dictionary size byte (`Blast/Blast.cs:190`).
+A literal mode greater than 1 raises `BlastException` with "Literal flag not zero or one".
+A dictionary size outside 4–6 raises "Dictionary size not in 4..6".
+
+## Token sequence
+
+Immediately after the header, the stream is a sequence of tokens.
+Tokens are bit-packed with no alignment between them.
+
+Each token begins with a single flag bit (`Blast/Blast.cs:152`):
+
+| Flag | Token |
+|---:|---|
+| `0` | Literal |
+| `1` | Length/distance pair, or end-of-stream marker |
+
+```
+token := 0 literal
+       | 1 length-code length-extra [ distance-code distance-extra ]
+```
+
+The distance part is absent only when the decoded length is 519, the end-of-stream marker.
+
+## Literals
+
+The literal encoding depends on the header's literal mode.
+
+**Uncoded (mode 0).**
+The literal is the next 8 bits, read as a plain integer field (`Blast/Blast.cs:183`).
+The value is not bit-reversed.
+When the literal is not byte aligned, its bits span two input bytes, low bits first.
+
+**Coded (mode 1).**
+The literal is a single symbol from the literal Huffman code.
+The symbol value (0–255) is the output byte.
+[Appendix A](#appendix-a-literal-code-table) lists the full code.
+The code favours ASCII text: space is 4 bits, common lower-case letters are 5 bits, and most control and high-bit bytes are 12–13 bits.
+
+Either way, the decoder appends the byte to the output.
+
+## Length codes
+
+A length is encoded as a length-code symbol followed by zero or more extra bits.
+
+```
+length = base[symbol] + extra
+```
+
+`extra` is a plain integer field of `extraBits[symbol]` bits, read LSB first.
+When `extraBits[symbol]` is 0, no bits are read and `extra` is 0.
+
+| Symbol | Stream code | Base | Extra bits | Lengths |
+|---:|:---|---:|---:|:---|
+| 0 | `11` | 3 | 0 | 3 |
+| 1 | `101` | 2 | 0 | 2 |
+| 2 | `100` | 4 | 0 | 4 |
+| 3 | `011` | 5 | 0 | 5 |
+| 4 | `0101` | 6 | 0 | 6 |
+| 5 | `0100` | 7 | 0 | 7 |
+| 6 | `0011` | 8 | 0 | 8 |
+| 7 | `00101` | 9 | 0 | 9 |
+| 8 | `00100` | 10 | 1 | 10–11 |
+| 9 | `00011` | 12 | 2 | 12–15 |
+| 10 | `00010` | 16 | 3 | 16–23 |
+| 11 | `000011` | 24 | 4 | 24–39 |
+| 12 | `000010` | 40 | 5 | 40–71 |
+| 13 | `000001` | 72 | 6 | 72–135 |
+| 14 | `0000001` | 136 | 7 | 136–263 |
+| 15 | `0000000` | 264 | 8 | 264–518; 519 = end of stream |
+
+Symbol 0 encodes length 3 and symbol 1 encodes length 2.
+This ordering gives length 3, the most common match length, the shortest code.
+
+Valid copy lengths are 2–518.
+The value 519 (symbol 15 with all 8 extra bits set) is the end-of-stream marker.
+
+The tables are `LENGTH_CODE_BASE` and `LENGTH_CODE_EXTRA` in `Blast/Blast.cs:60`.
+
+## Distance codes
+
+A distance is encoded as a distance-code symbol, followed by a fixed number of low-order extra bits.
+It follows the length immediately.
+
+The number of extra bits `e` depends on the length just decoded (`Blast/Blast.cs:215`):
+
+| Length | `e` |
+|---|---|
+| 2 | 2 |
+| 3–518 | `k` (the header dictionary size: 4, 5 or 6) |
+
+The distance is:
+
+```
+distance = (symbol << e) + extra + 1
+```
+
+`symbol` is 0–63 from the distance code.
+`extra` is an `e`-bit plain integer field, read LSB first.
+
+The resulting ranges are:
+
+| Length | `k` | Distance range |
+|---|---:|---|
+| 2 | any | 1–256 |
+| ≥ 3 | 4 | 1–1024 |
+| ≥ 3 | 5 | 1–2048 |
+| ≥ 3 | 6 | 1–4096 |
+
+Length-2 matches are limited to 256 bytes back, so their distance costs few bits.
+
+Distance code (stream codes):
+
+| Symbol | Stream code | Symbol | Stream code | Symbol | Stream code | Symbol | Stream code |
+|---:|:---|---:|:---|---:|:---|---:|:---|
+| 0 | `11` | 16 | `010110` | 32 | `0010111` | 48 | `00001111` |
+| 1 | `1011` | 17 | `010101` | 33 | `0010110` | 49 | `00001110` |
+| 2 | `1010` | 18 | `010100` | 34 | `0010101` | 50 | `00001101` |
+| 3 | `10011` | 19 | `010011` | 35 | `0010100` | 51 | `00001100` |
+| 4 | `10010` | 20 | `010010` | 36 | `0010011` | 52 | `00001011` |
+| 5 | `10001` | 21 | `010001` | 37 | `0010010` | 53 | `00001010` |
+| 6 | `10000` | 22 | `0100001` | 38 | `0010001` | 54 | `00001001` |
+| 7 | `011111` | 23 | `0100000` | 39 | `0010000` | 55 | `00001000` |
+| 8 | `011110` | 24 | `0011111` | 40 | `0001111` | 56 | `00000111` |
+| 9 | `011101` | 25 | `0011110` | 41 | `0001110` | 57 | `00000110` |
+| 10 | `011100` | 26 | `0011101` | 42 | `0001101` | 58 | `00000101` |
+| 11 | `011011` | 27 | `0011100` | 43 | `0001100` | 59 | `00000100` |
+| 12 | `011010` | 28 | `0011011` | 44 | `0001011` | 60 | `00000011` |
+| 13 | `011001` | 29 | `0011010` | 45 | `0001010` | 61 | `00000010` |
+| 14 | `011000` | 30 | `0011001` | 46 | `0001001` | 62 | `00000001` |
+| 15 | `010111` | 31 | `0011000` | 47 | `0001000` | 63 | `00000000` |
+
+A distance must not reach back before the first byte this stream has output.
+If it does, the decoder raises "Distance is too far back" (`Blast/Blast.cs:221`).
+
+The format permits any distance up to the dictionary size.
+The decoder does not check that a distance is consistent with the encoder's actual window; the encoding itself caps distances at `2^(k+6)`.
+
+## End-of-stream marker
+
+The end-of-stream marker is a token with:
+
+1. flag bit `1`;
+2. length symbol 15, stream code `0000000`;
+3. eight extra bits, all `1`, giving `264 + 255 = 519`.
+
+That is 16 bits in total: `1 0000000 11111111` in stream order.
+No distance follows.
+
+On reading the marker, the decoder (`Blast/Blast.cs:164`):
+
+1. writes all buffered output to the destination stream;
+2. sets the bit count to zero, so the next read starts at a byte boundary (the padding bits stay in the bit buffer);
+3. resets the output window, so a following stream cannot reference this stream's data.
+
+A truncated stream with no end-of-stream marker raises "Ran out of input before completing decompression".
+
+## Copy semantics and the sliding window
+
+A length/distance pair instructs the decoder to copy `length` bytes, starting `distance` bytes before the current output position.
+
+The copy proceeds forwards, byte by byte in effect.
+Overlapping copies, where `length > distance`, are valid and common.
+They repeat the most recent `distance` bytes until `length` bytes are produced.
+
+Examples:
+
+- distance 1, length 518: repeats the last byte 518 times;
+- distance 4, length 12: repeats the last four bytes three times;
+- distance 2, length 11, after output `AI`: produces `AIAIAIAIAIA`.
+
+`WriteWindowSegment` (`Blast/Blast.cs`) implements the overlap with block copies of at most `distance` bytes each.
+Because each chunk only reads bytes that are already written, the result equals a byte-by-byte forward copy.
+
+### Output buffer
+
+The decoder holds output in an 8192-byte buffer (`2 × MAX_WIN`, where `MAX_WIN` is 4096).
+The buffer doubles as the sliding window.
+
+Before each write, `EnsureBufferSpace` (`Blast/Blast.cs:364`) checks whether the write fits.
+When `position + required >= 8192`, the decoder:
+
+1. writes every byte except the most recent 4096 to the destination stream;
+2. moves the most recent 4096 bytes to the start of the buffer;
+3. sets the write position to 4096;
+4. adjusts the pending copy's source index by the same offset.
+
+The window always retains at least 4096 bytes of history once that much output exists.
+That covers the largest dictionary size.
+A single chunk is at most 518 bytes, so one shift always makes room.
+
+## Huffman code construction
+
+The three codes are canonical Huffman codes.
+Each code is fully defined by the bit length of each symbol.
+
+### Compact length encoding
+
+The source code stores symbol bit lengths in run-length form (`HuffmanTable.Construct`, `Blast/HuffmanTable.cs:82`).
+Each byte describes a run of symbols with equal bit length:
+
+```
+count  = (byte >> 4) + 1      // 1–16 symbols
+length = byte & 0x0F          // 0–15 bits
+```
+
+Runs are expanded in order, starting at symbol 0.
+For example, the length code's first byte `2` (`0x02`) gives one symbol of length 2.
+The next byte `35` (`0x23`) gives three symbols of length 3.
+
+| Code | Compact form |
+|---|---|
+| Length | `2, 35, 36, 53, 38, 23` |
+| Distance | `2, 20, 53, 230, 247, 151, 248` |
+| Literal | `11, 124, 8, 7, 28, 7, 188, 13, 76, 4, 10, 8, 12, 10, 12, 10, 8, 23, 8, 9, 7, 6, 7, 8, 7, 6, 55, 8, 23, 24, 12, 11, 7, 9, 11, 12, 6, 7, 22, 5, 7, 24, 6, 11, 9, 6, 7, 22, 7, 11, 38, 7, 9, 8, 25, 11, 8, 11, 9, 12, 8, 12, 5, 38, 5, 38, 5, 11, 7, 5, 6, 21, 6, 10, 53, 8, 7, 24, 10, 27, 44, 253, 253, 253, 252, 252, 252, 13, 12, 45, 12, 45, 12, 61, 12, 45, 44, 173` |
+
+Expanded, the codes have these length distributions:
+
+| Code | Symbols per bit length |
+|---|---|
+| Length | 2:1, 3:3, 4:3, 5:4, 6:3, 7:2 |
+| Distance | 2:1, 4:2, 5:4, 6:15, 7:26, 8:16 |
+| Literal | 4:1, 5:11, 6:20, 7:21, 8:16, 9:7, 10:5, 11:10, 12:91, 13:74 |
+
+Each code satisfies the Kraft equality (sum of `2^-length` is exactly 1), so each is complete.
+The maximum code length, `MAX_BITS`, is 13.
+
+### Decoding tables
+
+`Construct` builds two arrays per code:
+
+- `count[len]`: number of symbols with bit length `len`, for `len` in 1–13;
+- `symbol[]`: symbols sorted by bit length, then by symbol value within each length.
+
+### Canonical assignment
+
+Codes are assigned in the conventional canonical order, as in Deflate:
+
+1. Start with code value 0 at the shortest length.
+2. Assign consecutive integer values to the symbols of that length, in symbol order.
+3. Moving to the next length, double the next value (append a `0` bit), then continue.
+
+The stream code is the **bitwise complement** of that canonical value, written MSB first.
+In the stream's own terms, the first code of the shortest length is all ones.
+Each following code of the same length is one less.
+For a complete code, the last code of the longest length is all zeros.
+
+Example (length code):
+
+| Symbol | Bit length | Canonical value | Stream code |
+|---:|---:|---|---|
+| 0 | 2 | `00` | `11` |
+| 1 | 3 | `010` | `101` |
+| 2 | 3 | `011` | `100` |
+| 3 | 3 | `100` | `011` |
+| 4 | 4 | `1010` | `0101` |
+
+## Huffman decoding procedure
+
+`BlastDecoder.Decode` (`Blast/Blast.cs:276`) decodes one symbol.
+It is the canonical-code decoder from `blast.c`, operating directly on the bit buffer.
+
+Logically, the procedure is:
+
+```
+code  = 0    // canonical value accumulated so far
+first = 0    // first canonical value of the current length
+index = 0    // offset in symbol[] of the first symbol of the current length
+for len = 1 to MAX_BITS:
+    code  |= next_bit() XOR 1        // invert the stream bit
+    count  = h.count[len]
+    if code < first + count:
+        return h.symbol[index + (code - first)]
+    index += count
+    first  = (first + count) << 1
+    code <<= 1
+return -9                            // invalid code
+```
+
+Inverting each bit converts the stream code back to its canonical value.
+Accumulating MSB first allows a plain integer comparison against `first + count` at each length.
+
+### Bit buffer handling
+
+`Decode` reads the remaining bits from `BitStream`'s buffer first.
+It then reads further whole bytes straight from `InputBuffer`, up to `MAX_BITS + 1 - len` bits at a time, capped at 8.
+
+When a symbol is found, `Decode` writes the bit buffer state back (`Blast/Blast.cs:308`):
+
+- the buffer holds the unused high bits of the most recently loaded byte;
+- the bit count is `(previousCount - len) & 7`.
+
+Bits are never read past the byte that holds the last bit of the code.
+The `BitStream` and `Decode` therefore share a single, consistent position.
+
+### Invalid codes
+
+`Decode` returns -9 after 13 bits without a match.
+That cannot happen with the three built-in codes, because they are complete.
+Running out of input during a code raises "Ran out of input before completing decompression" from `InputBuffer.ConsumeByte` instead.
+
+## Decoder algorithm
+
+The complete decoding loop, as implemented by `Decompress` and `DecompressStream`:
+
+```
+procedure Decompress(input, output):
+    repeat:
+        DecompressStream()
+    while input has unread bytes
+
+procedure DecompressStream():
+    window.reset()                            // via the previous stream's final flush
+    lit = bits(8)
+    if lit > 1: error "Literal flag not zero or one"
+    k = bits(8)
+    if k < 4 or k > 6: error "Dictionary size not in 4..6"
+
+    try:
+        loop:
+            if bits(1) == 0:
+                if lit == 1: byte = decode(LITERAL)
+                else:        byte = bits(8)
+                window.append(byte)
+            else:
+                sym    = decode(LENGTH)
+                length = base[sym] + bits(extraBits[sym])
+                if length == 519: break
+                e      = (length == 2) ? 2 : k
+                dist   = (decode(DISTANCE) << e) + bits(e) + 1
+                if dist > bytes output so far in this stream:
+                    error "Distance is too far back"
+                window.copy(dist, length)
+    finally:
+        flush all buffered output
+        bitcount = 0                          // bit buffer value is not cleared
+```
+
+`bits(n)` reads an `n`-bit plain integer field, LSB first.
+`decode(T)` decodes one Huffman symbol with table `T`.
+
+## Errors
+
+All errors are reported as `Blast.BlastException`.
+The message identifies the cause.
+
+| Message | Cause | `blast.c` return code |
+|---|---|---:|
+| `Ran out of input before completing decompression` | Input ended in the middle of a stream | 2 |
+| `Literal flag not zero or one` | Header byte 0 is greater than 1 | -1 |
+| `Dictionary size not in 4..6` | Header byte 1 is not 4, 5 or 6 | -2 |
+| `Distance is too far back` | A distance reaches before the start of the current stream's output | -3 |
+
+`BlastException.OutputMessage` is defined but never raised.
+Write failures on the destination stream propagate as the stream's own exceptions.
+
+When an error occurs inside the token loop, the `finally` block still writes all decoded output to the destination stream.
+The destination therefore holds every byte decoded before the error.
+
+## Implementation behaviour
+
+These points describe behaviour specific to this implementation, or easily overlooked in the format.
+
+- **Multiple streams.**
+  Decoding continues while input remains after an end-of-stream marker.
+  This handles files made by concatenating separately compressed streams.
+- **Byte alignment between streams.**
+  Each new stream header starts on a byte boundary.
+  `BitStream.FlushBits` resets the bit count but not the bit buffer.
+  The padding bits therefore remain and are ORed into the first header byte of the next stream.
+  With zero padding, as encoders normally write it, this has no effect.
+  Non-zero padding corrupts the next header: for example, a padding bit of `1` turns literal mode 0 into mode 1.
+- **Truncated streams.**
+  A stream that ends without an end-of-stream marker raises "Ran out of input before completing decompression".
+  This applies even when the input ends cleanly between tokens.
+  Some producers write such streams; `BlastTest/test-files/apache-license.html.blast` is one.
+- **Independent windows.**
+  Each stream starts with an empty window.
+  A distance can never refer to a previous stream's output.
+- **Trailing data.**
+  Any byte after a stream's final byte is treated as a new header.
+  Trailing padding or junk therefore causes an error, and the bytes determine which one.
+  A single trailing `0x00` is a valid literal-mode byte, so it raises "Ran out of input before completing decompression".
+  The output decoded so far has already been flushed when this happens.
+- **Distance check.**
+  The check compares the distance with the current buffer position.
+  Once the window has shifted, the position is at least 4096, so any encodable distance passes.
+  This matches `blast.c`, which checks distances only before its first output flush.
+- **Output chunking.**
+  Output is written in chunks of variable size, not the fixed 4096-byte chunks of `blast.c`.
+  The output bytes are identical.
+
+## Worked example
+
+The test `basic_decompression_from_example` decodes these eight bytes, taken from `blast.c`:
+
+```
+00 04 82 24 25 8F 80 7F
+```
+
+**Header.**
+`00`: uncoded literals.
+`04`: `k = 4`, a 1024-byte dictionary.
+
+**Payload bits.**
+The remaining six bytes, each expanded LSB first, give this bit sequence:
+
+```
+82        24        25        8F        80        7F
+01000001  00100100  10100100  11110001  00000001  11111110
+```
+
+Concatenated, and split into fields:
+
+| Bits | Field | Value |
+|---|---|---|
+| `0` | flag | literal |
+| `10000010` | uncoded literal, LSB first | `0x41` = `A` |
+| `0` | flag | literal |
+| `10010010` | uncoded literal, LSB first | `0x49` = `I` |
+| `1` | flag | length/distance |
+| `00100` | length code | symbol 8: base 10, 1 extra bit |
+| `1` | length extra | 1, so length = 11 |
+| `11` | distance code | symbol 0 |
+| `1000` | distance extra (`e = k = 4`), LSB first | 1, so distance = `(0 << 4) + 1 + 1` = 2 |
+| `1` | flag | length/distance |
+| `0000000` | length code | symbol 15: base 264, 8 extra bits |
+| `11111111` | length extra | 255, so length = 519: end of stream |
+| `0` | padding | unused |
+
+**Output.**
+Two literals produce `AI`.
+The copy of 11 bytes from distance 2 produces `AIAIAIAIAIA`.
+The result is `AIAIAIAIAIAIA` (13 bytes).
+
+## Appendix A: literal code table
+
+The literal Huffman code, used when the header literal mode is 1.
+Stream codes are in input order: the leftmost bit is read first.
+
+| Symbol | Byte | Bits | Stream code |
+|---:|:---:|---:|:---|
+| 0x00 |  | 11 | `00001001001` |
+| 0x01 |  | 12 | `000001111111` |
+| 0x02 |  | 12 | `000001111110` |
+| 0x03 |  | 12 | `000001111101` |
+| 0x04 |  | 12 | `000001111100` |
+| 0x05 |  | 12 | `000001111011` |
+| 0x06 |  | 12 | `000001111010` |
+| 0x07 |  | 12 | `000001111001` |
+| 0x08 |  | 12 | `000001111000` |
+| 0x09 |  | 8 | `00011101` |
+| 0x0A |  | 7 | `0100011` |
+| 0x0B |  | 12 | `000001110111` |
+| 0x0C |  | 12 | `000001110110` |
+| 0x0D |  | 7 | `0100010` |
+| 0x0E |  | 12 | `000001110101` |
+| 0x0F |  | 12 | `000001110100` |
+| 0x10 |  | 12 | `000001110011` |
+| 0x11 |  | 12 | `000001110010` |
+| 0x12 |  | 12 | `000001110001` |
+| 0x13 |  | 12 | `000001110000` |
+| 0x14 |  | 12 | `000001101111` |
+| 0x15 |  | 12 | `000001101110` |
+| 0x16 |  | 12 | `000001101101` |
+| 0x17 |  | 12 | `000001101100` |
+| 0x18 |  | 12 | `000001101011` |
+| 0x19 |  | 12 | `000001101010` |
+| 0x1A |  | 13 | `0000001001001` |
+| 0x1B |  | 12 | `000001101001` |
+| 0x1C |  | 12 | `000001101000` |
+| 0x1D |  | 12 | `000001100111` |
+| 0x1E |  | 12 | `000001100110` |
+| 0x1F |  | 12 | `000001100101` |
+| 0x20 | space | 4 | `1111` |
+| 0x21 | `!` | 10 | `0000101001` |
+| 0x22 | `"` | 8 | `00011100` |
+| 0x23 | `#` | 12 | `000001100100` |
+| 0x24 | `$` | 10 | `0000101000` |
+| 0x25 | `%` | 12 | `000001100011` |
+| 0x26 | `&` | 10 | `0000100111` |
+| 0x27 | `'` | 8 | `00011011` |
+| 0x28 | `(` | 7 | `0100001` |
+| 0x29 | `)` | 7 | `0100000` |
+| 0x2A | `*` | 8 | `00011010` |
+| 0x2B | `+` | 9 | `000011011` |
+| 0x2C | `,` | 7 | `0011111` |
+| 0x2D | `-` | 6 | `100101` |
+| 0x2E | `.` | 7 | `0011110` |
+| 0x2F | `/` | 8 | `00011001` |
+| 0x30 | `0` | 7 | `0011101` |
+| 0x31 | `1` | 6 | `100100` |
+| 0x32 | `2` | 7 | `0011100` |
+| 0x33 | `3` | 7 | `0011011` |
+| 0x34 | `4` | 7 | `0011010` |
+| 0x35 | `5` | 7 | `0011001` |
+| 0x36 | `6` | 8 | `00011000` |
+| 0x37 | `7` | 7 | `0011000` |
+| 0x38 | `8` | 7 | `0010111` |
+| 0x39 | `9` | 8 | `00010111` |
+| 0x3A | `:` | 8 | `00010110` |
+| 0x3B | `;` | 12 | `000001100010` |
+| 0x3C | `<` | 11 | `00001001000` |
+| 0x3D | `=` | 7 | `0010110` |
+| 0x3E | `>` | 9 | `000011010` |
+| 0x3F | `?` | 11 | `00001000111` |
+| 0x40 | `@` | 12 | `000001100001` |
+| 0x41 | `A` | 6 | `100011` |
+| 0x42 | `B` | 7 | `0010101` |
+| 0x43 | `C` | 6 | `100010` |
+| 0x44 | `D` | 6 | `100001` |
+| 0x45 | `E` | 5 | `11101` |
+| 0x46 | `F` | 7 | `0010100` |
+| 0x47 | `G` | 8 | `00010101` |
+| 0x48 | `H` | 8 | `00010100` |
+| 0x49 | `I` | 6 | `100000` |
+| 0x4A | `J` | 11 | `00001000110` |
+| 0x4B | `K` | 9 | `000011001` |
+| 0x4C | `L` | 6 | `011111` |
+| 0x4D | `M` | 7 | `0010011` |
+| 0x4E | `N` | 6 | `011110` |
+| 0x4F | `O` | 6 | `011101` |
+| 0x50 | `P` | 7 | `0010010` |
+| 0x51 | `Q` | 11 | `00001000101` |
+| 0x52 | `R` | 6 | `011100` |
+| 0x53 | `S` | 6 | `011011` |
+| 0x54 | `T` | 6 | `011010` |
+| 0x55 | `U` | 7 | `0010001` |
+| 0x56 | `V` | 9 | `000011000` |
+| 0x57 | `W` | 8 | `00010011` |
+| 0x58 | `X` | 9 | `000010111` |
+| 0x59 | `Y` | 9 | `000010110` |
+| 0x5A | `Z` | 11 | `00001000100` |
+| 0x5B | `[` | 8 | `00010010` |
+| 0x5C | `\` | 11 | `00001000011` |
+| 0x5D | `]` | 9 | `000010101` |
+| 0x5E | `^` | 12 | `000001100000` |
+| 0x5F | `_` | 8 | `00010001` |
+| 0x60 | `` ` `` | 12 | `000001011111` |
+| 0x61 | `a` | 5 | `11100` |
+| 0x62 | `b` | 6 | `011001` |
+| 0x63 | `c` | 6 | `011000` |
+| 0x64 | `d` | 6 | `010111` |
+| 0x65 | `e` | 5 | `11011` |
+| 0x66 | `f` | 6 | `010110` |
+| 0x67 | `g` | 6 | `010101` |
+| 0x68 | `h` | 6 | `010100` |
+| 0x69 | `i` | 5 | `11010` |
+| 0x6A | `j` | 11 | `00001000010` |
+| 0x6B | `k` | 7 | `0010000` |
+| 0x6C | `l` | 5 | `11001` |
+| 0x6D | `m` | 6 | `010011` |
+| 0x6E | `n` | 5 | `11000` |
+| 0x6F | `o` | 5 | `10111` |
+| 0x70 | `p` | 6 | `010010` |
+| 0x71 | `q` | 10 | `0000100110` |
+| 0x72 | `r` | 5 | `10110` |
+| 0x73 | `s` | 5 | `10101` |
+| 0x74 | `t` | 5 | `10100` |
+| 0x75 | `u` | 5 | `10011` |
+| 0x76 | `v` | 8 | `00010000` |
+| 0x77 | `w` | 7 | `0001111` |
+| 0x78 | `x` | 8 | `00001111` |
+| 0x79 | `y` | 8 | `00001110` |
+| 0x7A | `z` | 10 | `0000100101` |
+| 0x7B | `{` | 11 | `00001000001` |
+| 0x7C | `\|` | 11 | `00001000000` |
+| 0x7D | `}` | 12 | `000001011110` |
+| 0x7E | `~` | 12 | `000001011101` |
+| 0x7F |  | 12 | `000001011100` |
+| 0x80 |  | 13 | `0000001001000` |
+| 0x81 |  | 13 | `0000001000111` |
+| 0x82 |  | 13 | `0000001000110` |
+| 0x83 |  | 13 | `0000001000101` |
+| 0x84 |  | 13 | `0000001000100` |
+| 0x85 |  | 13 | `0000001000011` |
+| 0x86 |  | 13 | `0000001000010` |
+| 0x87 |  | 13 | `0000001000001` |
+| 0x88 |  | 13 | `0000001000000` |
+| 0x89 |  | 13 | `0000000111111` |
+| 0x8A |  | 13 | `0000000111110` |
+| 0x8B |  | 13 | `0000000111101` |
+| 0x8C |  | 13 | `0000000111100` |
+| 0x8D |  | 13 | `0000000111011` |
+| 0x8E |  | 13 | `0000000111010` |
+| 0x8F |  | 13 | `0000000111001` |
+| 0x90 |  | 13 | `0000000111000` |
+| 0x91 |  | 13 | `0000000110111` |
+| 0x92 |  | 13 | `0000000110110` |
+| 0x93 |  | 13 | `0000000110101` |
+| 0x94 |  | 13 | `0000000110100` |
+| 0x95 |  | 13 | `0000000110011` |
+| 0x96 |  | 13 | `0000000110010` |
+| 0x97 |  | 13 | `0000000110001` |
+| 0x98 |  | 13 | `0000000110000` |
+| 0x99 |  | 13 | `0000000101111` |
+| 0x9A |  | 13 | `0000000101110` |
+| 0x9B |  | 13 | `0000000101101` |
+| 0x9C |  | 13 | `0000000101100` |
+| 0x9D |  | 13 | `0000000101011` |
+| 0x9E |  | 13 | `0000000101010` |
+| 0x9F |  | 13 | `0000000101001` |
+| 0xA0 |  | 13 | `0000000101000` |
+| 0xA1 |  | 13 | `0000000100111` |
+| 0xA2 |  | 13 | `0000000100110` |
+| 0xA3 |  | 13 | `0000000100101` |
+| 0xA4 |  | 13 | `0000000100100` |
+| 0xA5 |  | 13 | `0000000100011` |
+| 0xA6 |  | 13 | `0000000100010` |
+| 0xA7 |  | 13 | `0000000100001` |
+| 0xA8 |  | 13 | `0000000100000` |
+| 0xA9 |  | 13 | `0000000011111` |
+| 0xAA |  | 13 | `0000000011110` |
+| 0xAB |  | 13 | `0000000011101` |
+| 0xAC |  | 13 | `0000000011100` |
+| 0xAD |  | 13 | `0000000011011` |
+| 0xAE |  | 13 | `0000000011010` |
+| 0xAF |  | 13 | `0000000011001` |
+| 0xB0 |  | 12 | `000001011011` |
+| 0xB1 |  | 12 | `000001011010` |
+| 0xB2 |  | 12 | `000001011001` |
+| 0xB3 |  | 12 | `000001011000` |
+| 0xB4 |  | 12 | `000001010111` |
+| 0xB5 |  | 12 | `000001010110` |
+| 0xB6 |  | 12 | `000001010101` |
+| 0xB7 |  | 12 | `000001010100` |
+| 0xB8 |  | 12 | `000001010011` |
+| 0xB9 |  | 12 | `000001010010` |
+| 0xBA |  | 12 | `000001010001` |
+| 0xBB |  | 12 | `000001010000` |
+| 0xBC |  | 12 | `000001001111` |
+| 0xBD |  | 12 | `000001001110` |
+| 0xBE |  | 12 | `000001001101` |
+| 0xBF |  | 12 | `000001001100` |
+| 0xC0 |  | 12 | `000001001011` |
+| 0xC1 |  | 12 | `000001001010` |
+| 0xC2 |  | 12 | `000001001001` |
+| 0xC3 |  | 12 | `000001001000` |
+| 0xC4 |  | 12 | `000001000111` |
+| 0xC5 |  | 12 | `000001000110` |
+| 0xC6 |  | 12 | `000001000101` |
+| 0xC7 |  | 12 | `000001000100` |
+| 0xC8 |  | 12 | `000001000011` |
+| 0xC9 |  | 12 | `000001000010` |
+| 0xCA |  | 12 | `000001000001` |
+| 0xCB |  | 12 | `000001000000` |
+| 0xCC |  | 12 | `000000111111` |
+| 0xCD |  | 12 | `000000111110` |
+| 0xCE |  | 12 | `000000111101` |
+| 0xCF |  | 12 | `000000111100` |
+| 0xD0 |  | 12 | `000000111011` |
+| 0xD1 |  | 12 | `000000111010` |
+| 0xD2 |  | 12 | `000000111001` |
+| 0xD3 |  | 12 | `000000111000` |
+| 0xD4 |  | 12 | `000000110111` |
+| 0xD5 |  | 12 | `000000110110` |
+| 0xD6 |  | 12 | `000000110101` |
+| 0xD7 |  | 12 | `000000110100` |
+| 0xD8 |  | 12 | `000000110011` |
+| 0xD9 |  | 12 | `000000110010` |
+| 0xDA |  | 12 | `000000110001` |
+| 0xDB |  | 12 | `000000110000` |
+| 0xDC |  | 12 | `000000101111` |
+| 0xDD |  | 12 | `000000101110` |
+| 0xDE |  | 12 | `000000101101` |
+| 0xDF |  | 12 | `000000101100` |
+| 0xE0 |  | 13 | `0000000011000` |
+| 0xE1 |  | 12 | `000000101011` |
+| 0xE2 |  | 13 | `0000000010111` |
+| 0xE3 |  | 13 | `0000000010110` |
+| 0xE4 |  | 13 | `0000000010101` |
+| 0xE5 |  | 12 | `000000101010` |
+| 0xE6 |  | 13 | `0000000010100` |
+| 0xE7 |  | 13 | `0000000010011` |
+| 0xE8 |  | 13 | `0000000010010` |
+| 0xE9 |  | 12 | `000000101001` |
+| 0xEA |  | 13 | `0000000010001` |
+| 0xEB |  | 13 | `0000000010000` |
+| 0xEC |  | 13 | `0000000001111` |
+| 0xED |  | 13 | `0000000001110` |
+| 0xEE |  | 12 | `000000101000` |
+| 0xEF |  | 13 | `0000000001101` |
+| 0xF0 |  | 13 | `0000000001100` |
+| 0xF1 |  | 13 | `0000000001011` |
+| 0xF2 |  | 12 | `000000100111` |
+| 0xF3 |  | 12 | `000000100110` |
+| 0xF4 |  | 12 | `000000100101` |
+| 0xF5 |  | 13 | `0000000001010` |
+| 0xF6 |  | 13 | `0000000001001` |
+| 0xF7 |  | 13 | `0000000001000` |
+| 0xF8 |  | 13 | `0000000000111` |
+| 0xF9 |  | 13 | `0000000000110` |
+| 0xFA |  | 13 | `0000000000101` |
+| 0xFB |  | 13 | `0000000000100` |
+| 0xFC |  | 13 | `0000000000011` |
+| 0xFD |  | 13 | `0000000000010` |
+| 0xFE |  | 13 | `0000000000001` |
+| 0xFF |  | 13 | `0000000000000` |
