@@ -1,0 +1,52 @@
+DATASUS real-world test data: attribution and licence notice
+============================================================
+
+The files in this directory are NOT covered by the repository's
+Apache-2.0 licence. They are subject to the terms below.
+
+Source
+------
+
+Data: Ministério da Saúde / DATASUS.
+Dataset: CNES (Cadastro Nacional de Estabelecimentos de Saúde),
+"ST" (estabelecimentos) file for Acre, competência January 2024.
+
+File: STAC2401.dbc
+URL: ftp://ftp.datasus.gov.br/dissemin/publicos/CNES/200508_/Dados/ST/STAC2401.dbc
+Retrieved: 2026-12-06 (UTC)
+Size: 62,096 bytes
+SHA-256: b411030223ac367e16a024b0e0233c6d8a80f877a7b493d746cd3a46c82b42ab
+
+Each row describes a health establishment. The file holds no patient
+records.
+
+Licence
+-------
+
+The Ministry of Health's OpenDataSUS portal and dados.gov.br list CNES
+data under "Creative Commons Atribuição" (CC BY). The version is not
+stated.
+
+Licence: Creative Commons Attribution (CC BY), version unstated.
+
+Decreto nº 8.777/2016, art. 4, makes published federal open data free
+to use. Credit to the source is the only condition.
+
+Conditions
+----------
+
+- STAC2401.dbc is redistributed unmodified.
+- STAC2401.dbf-body.bin is a mechanical derivative of STAC2401.dbc.
+  It exists only to test a decompressor.
+- Credit: Ministério da Saúde / DATASUS.
+- No endorsement by the Ministério da Saúde or DATASUS is implied.
+
+Sources
+-------
+
+- Decreto nº 8.777, de 11 de maio de 2016:
+  https://www.planalto.gov.br/ccivil_03/_ato2015-2018/2016/decreto/d8777.htm
+- OpenDataSUS, CNES resource:
+  https://opendatasus.saude.gov.br/dataset/40a0d093-b12f-44a4-bdc7-bae8eb54dd04/resource/4f0c6f3f-cc21-4148-bb98-fe821fb9db12
+- dados.gov.br, "Hospitais e Leitos":
+  https://dados.gov.br/dados/conjuntos-dados/hospitais-e-leitos
