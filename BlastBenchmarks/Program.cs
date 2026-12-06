@@ -76,16 +76,13 @@ public static class Program
                 .WithMinIterationCount(8)
                 .WithMaxIterationCount(15);
 
-            if (!string.IsNullOrEmpty(blastTargetFramework))
-            {
-                defaultJob = defaultJob.WithArguments([new MsBuildArgument($"/p:BlastTargetFramework={blastTargetFramework}")]);
-            }
-
             config = config.AddJob(defaultJob);
         }
-        else if (!string.IsNullOrEmpty(blastTargetFramework))
+
+        if (!string.IsNullOrEmpty(blastTargetFramework))
         {
-            // Apply the MSBuild property to CLI-configured jobs (such as --job short) via a mutator job.
+            // Forward BlastTargetFramework to BenchmarkDotNet's generated child harness build
+            // for both the default job and CLI-configured jobs (such as --job short).
             config = config.AddJob(
                 Job.Default
                     .WithArguments([new MsBuildArgument($"/p:BlastTargetFramework={blastTargetFramework}")])

@@ -41,8 +41,7 @@ bench-netstandard *args:
 
 # Run a quick benchmark pass against the netstandard2.0 build
 bench-quick-netstandard *args:
-    BlastTargetFramework=netstandard2.0 dotnet restore BlastBenchmarks/BlastBenchmarks.csproj --locked-mode
-    BlastTargetFramework=netstandard2.0 dotnet run --project BlastBenchmarks --configuration Release --no-restore -- --job short {{args}}
+    just bench-netstandard --job short {{args}}
 
 # Pack the NuGet package and verify it contains both netstandard2.0 and net10.0 assemblies
 pack: restore
