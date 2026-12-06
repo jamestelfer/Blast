@@ -118,49 +118,128 @@ namespace Blast.Core
                         return DecodeStatus.InvalidData;
 
                     case DecoderPhase.ReadLiteralFlag:
-                    {
-                        if (inPos >= inLen)
                         {
-                            if (isFinalBlock)
+                            if (inPos >= inLen)
                             {
-                                _error = BlastErrorReason.UnexpectedEndOfInput;
+                                if (isFinalBlock)
+                                {
+                                    _error = BlastErrorReason.UnexpectedEndOfInput;
+                                    _phase = DecoderPhase.Faulted;
+                                    bytesConsumed = inPos;
+                                    bytesWritten = outPos;
+                                    return DecodeStatus.InvalidData;
+                                }
+
+                                bytesConsumed = inPos;
+                                bytesWritten = outPos;
+                                return DecodeStatus.NeedMoreInput;
+                            }
+
+                            byte litFlag = input[inPos++];
+                            if (litFlag > 1)
+                            {
+                                _error = BlastErrorReason.InvalidLiteralFlag;
                                 _phase = DecoderPhase.Faulted;
                                 bytesConsumed = inPos;
                                 bytesWritten = outPos;
                                 return DecodeStatus.InvalidData;
                             }
 
-                            bytesConsumed = inPos;
-                            bytesWritten = outPos;
-                            return DecodeStatus.NeedMoreInput;
+                            _codedLiterals = litFlag != 0;
+                            _phase = DecoderPhase.ReadDictSize;
+                            continue;
                         }
-
-                        byte litFlag = input[inPos++];
-                        if (litFlag > 1)
-                        {
-                            _error = BlastErrorReason.InvalidLiteralFlag;
-                            _phase = DecoderPhase.Faulted;
-                            bytesConsumed = inPos;
-                            bytesWritten = outPos;
-                            return DecodeStatus.InvalidData;
-                        }
-
-                        _codedLiterals = litFlag != 0;
-                        _phase = DecoderPhase.ReadDictSize;
-                        continue;
-                    }
 
                     case DecoderPhase.ReadDictSize:
-                    {
-                        if (inPos >= inLen)
                         {
-                            if (isFinalBlock)
+                            if (inPos >= inLen)
                             {
-                                _error = BlastErrorReason.UnexpectedEndOfInput;
+                                if (isFinalBlock)
+                                {
+                                    _error = BlastErrorReason.UnexpectedEndOfInput;
+                                    _phase = DecoderPhase.Faulted;
+                                    bytesConsumed = inPos;
+                                    bytesWritten = outPos;
+                                    return DecodeStatus.InvalidData;
+                                }
+
+                                bytesConsumed = inPos;
+                                bytesWritten = outPos;
+                                return DecodeStatus.NeedMoreInput;
+                            }
+
+                            byte dictByte = input[inPos++];
+                            if (dictByte < 4 || dictByte > 6)
+                            {
+                                _error = BlastErrorReason.InvalidDictionarySize;
                                 _phase = DecoderPhase.Faulted;
                                 bytesConsumed = inPos;
                                 bytesWritten = outPos;
                                 return DecodeStatus.InvalidData;
+                            }
+
+                            _dictBits = dictByte;
+                            _bitBuffer = 0;
+                            _bitCount = 0;
+                            _windowPos = 0;
+                            _streamOutputCount = 0;
+                            _pendingLength = 0;
+                            _pendingDistance = 0;
+                            _phase = DecoderPhase.TokenLoop;
+                            continue;
+                        }
+
+                    case DecoderPhase.DrainPendingCopy:
+                        {
+                            if (outPos >= outLen)
+                            {
+                                bytesConsumed = inPos;
+                                bytesWritten = outPos;
+                                return DecodeStatus.OutputFull;
+                            }
+
+                            int available = outLen - outPos;
+                            int toCopy = _pendingLength <= available ? _pendingLength : available;
+                            int streamOutStart = outPos;
+
+                            CopyToOutput(output, ref outPos, streamOutStart, _pendingDistance, toCopy);
+                            UpdateWindowFromOutput(output.Slice(streamOutStart, toCopy));
+                            AdvanceStreamOutputCount(toCopy);
+
+                            _pendingLength -= toCopy;
+                            if (_pendingLength > 0)
+                            {
+                                bytesConsumed = inPos;
+                                bytesWritten = outPos;
+                                return DecodeStatus.OutputFull;
+                            }
+
+                            _phase = DecoderPhase.TokenLoop;
+                            continue;
+                        }
+
+                    case DecoderPhase.StreamBoundary:
+                        {
+                            if (!_multiStream)
+                            {
+                                _phase = DecoderPhase.Done;
+                                bytesConsumed = inPos;
+                                bytesWritten = outPos;
+                                return DecodeStatus.Done;
+                            }
+
+                            if (inPos < inLen)
+                            {
+                                _phase = DecoderPhase.ReadLiteralFlag;
+                                continue;
+                            }
+
+                            if (isFinalBlock)
+                            {
+                                _phase = DecoderPhase.Done;
+                                bytesConsumed = inPos;
+                                bytesWritten = outPos;
+                                return DecodeStatus.Done;
                             }
 
                             bytesConsumed = inPos;
@@ -168,104 +247,25 @@ namespace Blast.Core
                             return DecodeStatus.NeedMoreInput;
                         }
 
-                        byte dictByte = input[inPos++];
-                        if (dictByte < 4 || dictByte > 6)
-                        {
-                            _error = BlastErrorReason.InvalidDictionarySize;
-                            _phase = DecoderPhase.Faulted;
-                            bytesConsumed = inPos;
-                            bytesWritten = outPos;
-                            return DecodeStatus.InvalidData;
-                        }
-
-                        _dictBits = dictByte;
-                        _bitBuffer = 0;
-                        _bitCount = 0;
-                        _windowPos = 0;
-                        _streamOutputCount = 0;
-                        _pendingLength = 0;
-                        _pendingDistance = 0;
-                        _phase = DecoderPhase.TokenLoop;
-                        continue;
-                    }
-
-                    case DecoderPhase.DrainPendingCopy:
-                    {
-                        if (outPos >= outLen)
-                        {
-                            bytesConsumed = inPos;
-                            bytesWritten = outPos;
-                            return DecodeStatus.OutputFull;
-                        }
-
-                        int available = outLen - outPos;
-                        int toCopy = _pendingLength <= available ? _pendingLength : available;
-                        int streamOutStart = outPos;
-
-                        CopyToOutput(output, ref outPos, streamOutStart, _pendingDistance, toCopy);
-                        UpdateWindowFromOutput(output.Slice(streamOutStart, toCopy));
-                        AdvanceStreamOutputCount(toCopy);
-
-                        _pendingLength -= toCopy;
-                        if (_pendingLength > 0)
-                        {
-                            bytesConsumed = inPos;
-                            bytesWritten = outPos;
-                            return DecodeStatus.OutputFull;
-                        }
-
-                        _phase = DecoderPhase.TokenLoop;
-                        continue;
-                    }
-
-                    case DecoderPhase.StreamBoundary:
-                    {
-                        if (!_multiStream)
-                        {
-                            _phase = DecoderPhase.Done;
-                            bytesConsumed = inPos;
-                            bytesWritten = outPos;
-                            return DecodeStatus.Done;
-                        }
-
-                        if (inPos < inLen)
-                        {
-                            _phase = DecoderPhase.ReadLiteralFlag;
-                            continue;
-                        }
-
-                        if (isFinalBlock)
-                        {
-                            _phase = DecoderPhase.Done;
-                            bytesConsumed = inPos;
-                            bytesWritten = outPos;
-                            return DecodeStatus.Done;
-                        }
-
-                        bytesConsumed = inPos;
-                        bytesWritten = outPos;
-                        return DecodeStatus.NeedMoreInput;
-                    }
-
                     case DecoderPhase.TokenLoop:
-                    {
-                        DecodeStatus loopStatus = RunTokenLoop(
-                            input,
-                            output,
-                            ref inPos,
-                            ref outPos,
-                            isFinalBlock);
-
-                        if (loopStatus == DecodeStatus.Done && _phase == DecoderPhase.StreamBoundary)
                         {
-                            // End-of-stream marker hit; loop around to evaluate StreamBoundary.
-                            continue;
-                        }
+                            DecodeStatus loopStatus = RunTokenLoop(
+                                input,
+                                output,
+                                ref inPos,
+                                ref outPos,
+                                isFinalBlock);
 
-                        bytesConsumed = inPos;
-                        bytesWritten = outPos;
-                        return loopStatus;
-                    }
+                            if (loopStatus == DecodeStatus.Done && _phase == DecoderPhase.StreamBoundary)
+                            {
+                                // End-of-stream marker hit; loop around to evaluate StreamBoundary.
+                                continue;
+                            }
+
+                            bytesConsumed = inPos;
+                            bytesWritten = outPos;
+                            return loopStatus;
+                        }
                 }
             }
         }
