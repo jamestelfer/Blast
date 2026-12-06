@@ -20,15 +20,11 @@ namespace Blast
     /// followed by a 4-byte CRC (skipped, matching <c>read.dbc</c>'s <c>dbc2dbf</c>), followed
     /// by a single PKWare DCL implode stream whose decoded output forms the DBF body.
     /// </remarks>
-    internal struct DbcHeaderReader
+    internal partial struct DbcHeaderReader
     {
         internal const int PrefixLength = 10;
         internal const int MinDbfHeaderLength = 32;
         internal const int CrcLength = 4;
-
-        internal const string TruncatedHeaderMessage = "DATASUS .dbc header is truncated";
-        internal const string InvalidHeaderLengthMessage = "DATASUS .dbc header length is less than 32 bytes";
-        internal const string TruncatedCrcMessage = "DATASUS .dbc CRC is truncated";
 
         private enum Phase : byte
         {
@@ -206,16 +202,6 @@ namespace Blast
                 }
             }
         }
-
-        internal BlastException CreateException(BlastErrorReason coreError) =>
-            _error switch
-            {
-                DbcErrorReason.TruncatedHeader => new BlastException(TruncatedHeaderMessage),
-                DbcErrorReason.InvalidHeaderLength => new BlastException(InvalidHeaderLengthMessage),
-                DbcErrorReason.TruncatedCrc => new BlastException(TruncatedCrcMessage),
-                DbcErrorReason.EmptyPayload => new BlastException(BlastException.OutOfInputMessage),
-                _ => BlastDecoder.CreateException(coreError)
-            };
 
         private DecodeStatus HandleOutputFullDuringHeader(
             int remainingInputBytes,

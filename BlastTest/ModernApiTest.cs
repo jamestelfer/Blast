@@ -615,6 +615,7 @@ namespace BlastTests
             {
                 Path.Combine(repoRoot, "Blast", "Modern", "BlastCodec.NonThrowing.cs"),
                 Path.Combine(repoRoot, "Blast", "Modern", "BlastDecompressOptions.cs"),
+                Path.Combine(repoRoot, "Blast", "Modern", "DbcHeaderReader.cs"),
             };
 
             string coreDir = Path.Combine(repoRoot, "Blast", "Core");

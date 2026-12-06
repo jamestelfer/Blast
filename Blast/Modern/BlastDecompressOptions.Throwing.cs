@@ -10,7 +10,7 @@ namespace Blast
     public sealed partial class BlastDecompressOptions
     {
         /// <summary>
-        /// Validates the options and throws an <see cref="ArgumentException"/> if any
+        /// Validates the options and throws an <see cref="ArgumentOutOfRangeException"/> if any
         /// setting is invalid. A <see langword="null"/> reference represents
         /// <see cref="Default"/> and is always valid.
         /// </summary>

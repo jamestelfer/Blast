@@ -338,9 +338,11 @@ namespace BlastTests
         }
 
         [Fact]
-        public void malformed_dbc_with_empty_destination_still_throws_from_try_decompress()
+        public void malformed_dbc_with_empty_destination_fails_without_throwing_on_non_throwing_apis()
         {
-            // Ensure TryDecompress never misreports a truncated header/CRC as "destination too small".
+            // Ensure TryDecompress returns false with bytesWritten = 0 and OperationStatus
+            // reports InvalidData (not DestinationTooSmall) on truncated headers, truncated CRCs,
+            // and empty payloads even when destination is empty.
             byte[][] cases =
             {
                 CreateRawPrefix(31, totalLength: 64),
@@ -351,23 +353,155 @@ namespace BlastTests
 
             foreach (byte[] malformed in cases)
             {
-                Should.Throw<BlastException>(() => BlastCodec.TryDecompress(malformed, Span<byte>.Empty, out _, DbcOptions));
-                BlastCodec.Decompress(malformed, Span<byte>.Empty, out _, out _, DbcOptions)
+                int tryWritten = -1;
+                BlastCodec.TryDecompress(malformed, Span<byte>.Empty, out tryWritten, DbcOptions).ShouldBeFalse();
+                tryWritten.ShouldBe(0);
+
+                BlastCodec.Decompress(malformed, Span<byte>.Empty, out int consumed, out int opWritten, DbcOptions)
                     .ShouldBe(OperationStatus.InvalidData);
+                consumed.ShouldBeInRange(0, malformed.Length);
+                opWritten.ShouldBe(0);
             }
         }
 
         [Fact]
-        public void invalid_input_format_enum_value_throws_argument_out_of_range()
+        public void invalid_input_format_enum_value_fails_according_to_api_contract()
         {
             var badOptions = new BlastDecompressOptions { InputFormat = (BlastInputFormat)99 };
             byte[] dummy = { 0x00, 0x04, 0x01, 0xff };
 
+            // Throwing APIs reject undefined InputFormat values with ArgumentOutOfRangeException.
             Should.Throw<ArgumentOutOfRangeException>(() => new BlastDecoder(Stream.Null, Stream.Null, badOptions));
             Should.Throw<ArgumentOutOfRangeException>(() => new BlastDecompressionStream(new MemoryStream(dummy), badOptions));
             Should.Throw<ArgumentOutOfRangeException>(() => BlastCodec.Decompress(dummy, badOptions));
-            Should.Throw<ArgumentOutOfRangeException>(() => BlastCodec.TryDecompress(dummy, new byte[16], out _, badOptions));
-            Should.Throw<ArgumentOutOfRangeException>(() => BlastCodec.Decompress(dummy, new byte[16], out _, out _, badOptions));
+
+            // Non-throwing APIs never throw: TryDecompress returns false with bytesWritten = 0,
+            // and OperationStatus returns InvalidData with zero counts.
+            int tryWritten = -1;
+            BlastCodec.TryDecompress(dummy, new byte[16], out tryWritten, badOptions).ShouldBeFalse();
+            tryWritten.ShouldBe(0);
+
+            int consumed = -1;
+            int opWritten = -1;
+            BlastCodec.Decompress(dummy, new byte[16], out consumed, out opWritten, badOptions)
+                .ShouldBe(OperationStatus.InvalidData);
+            consumed.ShouldBe(0);
+            opWritten.ShouldBe(0);
+
+            badOptions.TryValidate().ShouldBeFalse();
+            BlastDecompressOptions.TryValidate(badOptions, out _).ShouldBeFalse();
+        }
+
+        [Fact]
+        public void non_throwing_apis_never_throw_on_fuzzed_dbc_inputs()
+        {
+            // Mutate in-memory copies of STAC2401.dbc (never modifying the file on disk) across
+            // header, length field (bytes 8-9), CRC, payload boundary, and random inputs.
+            var (stacDbc, headerLength, _) = LoadDbcCase(DbcCorpusIds[0]);
+
+            var fuzzedInputs = new List<(string Label, byte[] Data)>
+            {
+                ("empty", Array.Empty<byte>()),
+                ("trunc-1", stacDbc[..1]),
+                ("trunc-9", stacDbc[..9]),
+                ("trunc-10", stacDbc[..10]),
+                ("trunc-half-header", stacDbc[..(headerLength / 2)]),
+                ("trunc-header-minus-1", stacDbc[..(headerLength - 1)]),
+                ("trunc-crc-0", stacDbc[..headerLength]),
+                ("trunc-crc-2", stacDbc[..(headerLength + 2)]),
+                ("trunc-payload-0", stacDbc[..(headerLength + 4)]),
+                ("trunc-payload-1", stacDbc[..(headerLength + 5)]),
+                ("trunc-payload-16", stacDbc[..(headerLength + 20)]),
+                ("trunc-half-file", stacDbc[..(stacDbc.Length / 2)]),
+            };
+
+            // Mutated header length values (bytes 8..9) on an in-memory copy of the first 8 KB.
+            byte[] samplePrefix = stacDbc[..Math.Min(stacDbc.Length, headerLength + 512)];
+            ushort[] mutatedHeaderLengths = { 0, 1, 9, 10, 31, 32, 33, 64, 512, 4096, 32768, 65535 };
+            foreach (ushort h in mutatedHeaderLengths)
+            {
+                byte[] copy = (byte[])samplePrefix.Clone();
+                copy[8] = (byte)(h & 0xFF);
+                copy[9] = (byte)((h >> 8) & 0xFF);
+                fuzzedInputs.Add(($"mutated-H-{h}", copy));
+            }
+
+            // Deterministic random mutations of header, CRC, and payload bytes, plus pure random buffers.
+            var rng = new Random(0x27DBC001);
+            for (int i = 0; i < 64; i++)
+            {
+                byte[] copy = (byte[])samplePrefix.Clone();
+                int flips = rng.Next(1, 16);
+                for (int f = 0; f < flips; f++)
+                {
+                    int idx = rng.Next(copy.Length);
+                    copy[idx] ^= (byte)rng.Next(1, 256);
+                }
+
+                // Vary total slice length to hit header, CRC, and payload truncations as well.
+                int sliceLen = rng.Next(0, copy.Length + 1);
+                fuzzedInputs.Add(($"mutated-stac-{i}", copy[..sliceLen]));
+            }
+
+            for (int i = 0; i < 64; i++)
+            {
+                byte[] randomBuf = new byte[rng.Next(0, 256)];
+                rng.NextBytes(randomBuf);
+                fuzzedInputs.Add(($"random-{i}", randomBuf));
+            }
+
+            byte[][] destinations =
+            {
+                Array.Empty<byte>(),
+                new byte[1],
+                new byte[32],
+                new byte[16384],
+            };
+
+            BlastDecompressOptions[] optionVariants =
+            {
+                DbcOptions,
+                new BlastDecompressOptions { InputFormat = BlastInputFormat.DatasusDbc, AllowMissingEndMarker = false },
+                new BlastDecompressOptions { InputFormat = BlastInputFormat.DatasusDbc, AllowConcatenatedStreams = false },
+            };
+
+            for (int i = 0; i < fuzzedInputs.Count; i++)
+            {
+                var (label, data) = fuzzedInputs[i];
+                BlastDecompressOptions opts = optionVariants[i % optionVariants.Length];
+
+                foreach (byte[] dest in destinations)
+                {
+                    int tryWritten = -1;
+                    bool ok = BlastCodec.TryDecompress(data, dest, out tryWritten, opts);
+                    if (ok)
+                    {
+                        tryWritten.ShouldBeInRange(0, dest.Length, $"TryDecompress bytesWritten out of range on '{label}'");
+                    }
+                    else
+                    {
+                        tryWritten.ShouldBe(0, $"Failed TryDecompress must zero bytesWritten on '{label}'");
+                    }
+
+                    OperationStatus status = BlastCodec.Decompress(data, dest, out int consumed, out int opWritten, opts);
+                    (status is OperationStatus.Done
+                        or OperationStatus.DestinationTooSmall
+                        or OperationStatus.InvalidData)
+                        .ShouldBeTrue($"Unexpected OperationStatus {status} on '{label}'");
+                    consumed.ShouldBeInRange(0, data.Length, $"bytesConsumed out of range on '{label}'");
+                    opWritten.ShouldBeInRange(0, dest.Length, $"bytesWritten out of range on '{label}'");
+
+                    if (status == OperationStatus.Done)
+                    {
+                        ok.ShouldBeTrue($"TryDecompress and OperationStatus disagreed on Done for '{label}'");
+                        tryWritten.ShouldBe(opWritten, $"bytesWritten mismatch on '{label}'");
+                    }
+                    else
+                    {
+                        ok.ShouldBeFalse($"TryDecompress must return false when OperationStatus is {status} on '{label}'");
+                    }
+                }
+            }
         }
 
         [Fact]
@@ -449,10 +583,21 @@ namespace BlastTests
         {
             foreach (ApiKind api in AllApis)
             {
+                if (api == ApiKind.CodecTryDecompress)
+                {
+                    int tryWritten = -1;
+                    BlastCodec.TryDecompress(inputBytes, new byte[1024], out tryWritten, options)
+                        .ShouldBeFalse();
+                    tryWritten.ShouldBe(0);
+                    continue;
+                }
+
                 if (api == ApiKind.CodecOperationStatus)
                 {
-                    BlastCodec.Decompress(inputBytes, new byte[1024], out _, out _, options)
+                    BlastCodec.Decompress(inputBytes, new byte[1024], out int consumed, out int written, options)
                         .ShouldBe(OperationStatus.InvalidData);
+                    consumed.ShouldBeInRange(0, inputBytes.Length);
+                    written.ShouldBeInRange(0, 1024);
                     continue;
                 }
 

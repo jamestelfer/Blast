@@ -157,8 +157,13 @@ When `InputFormat` is `BlastInputFormat.DatasusDbc`:
   trailing bytes after the end of that stream are ignored, matching `dbc2dbf`.
 - Malformed or truncated `.dbc` framing (fewer than 10 bytes, `H < 32`, header truncated
   before `H` bytes, or CRC truncated before 4 bytes) throws `BlastException` from the
-  throwing APIs and returns `OperationStatus.InvalidData` from the `OperationStatus`
-  overload.
+  throwing APIs (`BlastDecoder`, `BlastDecompressionStream`, and
+  `BlastCodec.Decompress(ReadOnlySpan<byte>)`), returns `false` with `bytesWritten = 0`
+  from `BlastCodec.TryDecompress`, and returns `OperationStatus.InvalidData` from the
+  `OperationStatus` overload. An undefined `BlastInputFormat` value throws
+  `ArgumentOutOfRangeException` from the throwing APIs, returns `false` with
+  `bytesWritten = 0` from `BlastCodec.TryDecompress`, and returns
+  `OperationStatus.InvalidData` with zero counts from the `OperationStatus` overload.
 
 ## Variations from `blast.c`
 

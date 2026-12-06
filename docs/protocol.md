@@ -436,7 +436,7 @@ Framing is handled by the internal, resumable, exception-free `DbcHeaderReader` 
 3. **Skip CRC (`SkipCrc`).** Consumes and discards the 4-byte CRC immediately following the DBF header without validating it, matching `read.dbc`'s `dbc2dbf`. Reaching EOF before all 4 CRC bytes are read reports a truncated CRC.
 4. **Decode payload (`DecodePayload`).** Hands remaining input bytes to `BlastDecoderCore` configured for a single stream (`multiStream = false`, ignoring `AllowConcatenatedStreams`). `AllowMissingEndMarker` continues to apply to the embedded stream. Any trailing bytes after the end of the single implode stream are ignored (matching `dbc2dbf`), and `bytesConsumed` in the `OperationStatus` overload stops at the exact end of the single stream.
 
-Framing errors report `OperationStatus.InvalidData` from the `OperationStatus` overload and throw `BlastException` from all throwing APIs:
+Framing errors return `false` with `bytesWritten = 0` from `BlastCodec.TryDecompress`, report `OperationStatus.InvalidData` from the `OperationStatus` overload, and throw `BlastException` from all throwing APIs (`BlastDecoder`, `BlastDecompressionStream`, and `BlastCodec.Decompress(ReadOnlySpan<byte>)`):
 
 | `DbcErrorReason` | `BlastException` message | Cause |
 |---|---|---|
