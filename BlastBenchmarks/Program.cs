@@ -12,8 +12,20 @@ namespace BlastBenchmarks;
 
 public static class Program
 {
-    public static void Main(string[] args)
+    public static int Main(string[] args)
     {
+#if !BLAST_NETSTANDARD20
+        if (args.Length >= 2 && string.Equals(args[0], "--encode-corpus", StringComparison.Ordinal))
+        {
+            return CorpusEncoderTool.EncodeCorpusToDirectory(args[1]);
+        }
+
+        if (args.Length >= 1 && string.Equals(args[0], "--compression-ratios", StringComparison.Ordinal))
+        {
+            return CorpusEncoderTool.PrintCompressionRatios();
+        }
+#endif
+
         bool hasJobArg = HasOption(args, "-j", "--job");
         bool hasFilterOrListOrHelp = HasOption(
             args,
@@ -38,6 +50,7 @@ public static class Program
 
         var config = CreateConfig(includeDefaultJob: !hasJobArg, blastTargetFramework);
         BenchmarkSwitcher.FromAssembly(typeof(Program).Assembly).Run(effectiveArgs, config);
+        return 0;
     }
 
     private static bool HasOption(string[] args, params string[] names)

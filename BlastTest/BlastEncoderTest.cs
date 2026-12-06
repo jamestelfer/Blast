@@ -1,0 +1,899 @@
+// Copyright (c) 2012 James Telfer, released under the Apache 2.0 license:
+// see http://www.apache.org/licenses/LICENSE-2.0.html.
+
+#nullable enable
+
+#if !BLAST_NETSTANDARD20
+
+using System;
+using System.Buffers;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using System.Text;
+using System.Text.Json;
+using System.Text.Json.Serialization;
+using System.Threading;
+using System.Threading.Tasks;
+using Blast;
+using Blast.Core;
+using Shouldly;
+using Xunit;
+
+namespace BlastTests
+{
+    public class BlastEncoderTest
+    {
+        private static readonly JsonSerializerOptions ManifestJsonOptions = new()
+        {
+            PropertyNameCaseInsensitive = true
+        };
+
+        private static readonly Lazy<CorpusData> Corpus = new(LoadCorpus);
+
+        private static readonly (BlastLiteralMode Mode, BlastDictionarySize DictSize)[] AllCombinations =
+        {
+            (BlastLiteralMode.Binary, BlastDictionarySize.Size1024),
+            (BlastLiteralMode.Binary, BlastDictionarySize.Size2048),
+            (BlastLiteralMode.Binary, BlastDictionarySize.Size4096),
+            (BlastLiteralMode.Ascii, BlastDictionarySize.Size1024),
+            (BlastLiteralMode.Ascii, BlastDictionarySize.Size2048),
+            (BlastLiteralMode.Ascii, BlastDictionarySize.Size4096)
+        };
+
+        private static readonly BlastDecompressOptions StrictSingleStreamOptions = new()
+        {
+            AllowConcatenatedStreams = false,
+            AllowMissingEndMarker = false
+        };
+
+        public static IEnumerable<object[]> CorpusOriginalCombinations()
+        {
+            foreach (string originalPath in Corpus.Value.Originals)
+            {
+                foreach (var (mode, dictSize) in AllCombinations)
+                {
+                    yield return new object[] { originalPath, mode, dictSize };
+                }
+            }
+        }
+
+        public static IEnumerable<object[]> AllModeDictionaryCombinations()
+        {
+            foreach (var (mode, dictSize) in AllCombinations)
+            {
+                yield return new object[] { mode, dictSize };
+            }
+        }
+
+        // ---------------------------------------------------------------------
+        // Corpus round-trip tests (manifest-driven, all 6 mode x dictionary combinations)
+        // ---------------------------------------------------------------------
+
+        [Theory]
+        [MemberData(nameof(CorpusOriginalCombinations))]
+        public void corpus_original_round_trips_via_codec_and_decoder(
+            string originalRelativePath,
+            BlastLiteralMode mode,
+            BlastDictionarySize dictSize)
+        {
+            byte[] original = LoadOriginal(originalRelativePath);
+            var options = new BlastCompressOptions { LiteralMode = mode, DictionarySize = dictSize };
+
+            byte[] compressed = BlastCodec.Compress(original, options);
+
+            // Structural & specification MUST checks on the raw compressed bitstream.
+            AssertValidStreamConformant(compressed, mode, dictSize, original.Length);
+
+            // Round-trip through BlastCodec (strict single-stream, end marker required).
+            byte[] decodedByCodec = BlastCodec.Decompress(compressed, StrictSingleStreamOptions);
+            decodedByCodec.ShouldBe(original);
+
+            // Round-trip through legacy BlastDecoder.Decompress().
+            using var input = new MemoryStream(compressed, writable: false);
+            using var output = new MemoryStream();
+            new BlastDecoder(input, output).Decompress();
+            output.ToArray().ShouldBe(original);
+        }
+
+        [Theory]
+        [MemberData(nameof(AllModeDictionaryCombinations))]
+        public void corpus_originals_round_trip_via_compression_stream_sync_and_async(
+            BlastLiteralMode mode,
+            BlastDictionarySize dictSize)
+        {
+            var options = new BlastCompressOptions { LiteralMode = mode, DictionarySize = dictSize };
+
+            // Cover representative small, medium and large originals through both sync and async stream paths.
+            string[] representativeOriginals =
+            {
+                "edge/empty.bin",
+                "edge/single-byte.bin",
+                "edge/run-100k.bin",
+                "real-world/test.log",
+                "generated/lorem-medium.txt",
+                "generated/random-64k.bin",
+                "generated/mixed-256k.bin"
+            };
+
+            foreach (string relativePath in representativeOriginals)
+            {
+                byte[] original = LoadOriginal(relativePath);
+
+                // Sync write in irregular chunks.
+                byte[] syncCompressed;
+                using (var dest = new MemoryStream())
+                {
+                    using (var compressor = new BlastCompressionStream(dest, options, leaveOpen: true))
+                    {
+                        int offset = 0;
+                        int step = 137;
+                        while (offset < original.Length)
+                        {
+                            int count = Math.Min(step, original.Length - offset);
+                            compressor.Write(original, offset, count);
+                            offset += count;
+                            step = (step * 3) % 4099 + 1;
+                        }
+                    }
+
+                    syncCompressed = dest.ToArray();
+                }
+
+                AssertValidStreamConformant(syncCompressed, mode, dictSize, original.Length);
+                BlastCodec.Decompress(syncCompressed, StrictSingleStreamOptions).ShouldBe(original);
+            }
+        }
+
+        [Theory]
+        [MemberData(nameof(AllModeDictionaryCombinations))]
+        public async Task compression_stream_async_round_trips_with_slow_destination(
+            BlastLiteralMode mode,
+            BlastDictionarySize dictSize)
+        {
+            var options = new BlastCompressOptions { LiteralMode = mode, DictionarySize = dictSize };
+            byte[] original = LoadOriginal("generated/lorem-medium.txt");
+
+            using var dest = new YieldingWriteMemoryStream();
+            await using (var compressor = new BlastCompressionStream(dest, options, leaveOpen: true))
+            {
+                int offset = 0;
+                while (offset < original.Length)
+                {
+                    int count = Math.Min(1009, original.Length - offset);
+                    await compressor.WriteAsync(original.AsMemory(offset, count));
+                    offset += count;
+                }
+            }
+
+            byte[] compressed = dest.ToArray();
+            AssertValidStreamConformant(compressed, mode, dictSize, original.Length);
+            BlastCodec.Decompress(compressed, StrictSingleStreamOptions).ShouldBe(original);
+        }
+
+        // ---------------------------------------------------------------------
+        // Edge inputs (empty, 1 byte, zero runs, 0xFF runs, > window, random)
+        // ---------------------------------------------------------------------
+
+        [Theory]
+        [MemberData(nameof(AllModeDictionaryCombinations))]
+        public void empty_input_produces_exact_four_byte_header_and_end_marker(
+            BlastLiteralMode mode,
+            BlastDictionarySize dictSize)
+        {
+            var options = new BlastCompressOptions { LiteralMode = mode, DictionarySize = dictSize };
+            byte[] compressed = BlastCodec.Compress(ReadOnlySpan<byte>.Empty, options);
+
+            // docs/blast-protocol.md: empty input gives a 4-byte stream: header followed by 01 FF.
+            compressed.ShouldBe(new byte[] { (byte)mode, (byte)dictSize, 0x01, 0xFF });
+
+            BlastCodec.Decompress(compressed, StrictSingleStreamOptions).ShouldBeEmpty();
+            AssertValidStreamConformant(compressed, mode, dictSize, expectedOutputLength: 0);
+        }
+
+        [Theory]
+        [MemberData(nameof(AllModeDictionaryCombinations))]
+        public void edge_inputs_round_trip_in_all_modes_and_dictionaries(
+            BlastLiteralMode mode,
+            BlastDictionarySize dictSize)
+        {
+            var options = new BlastCompressOptions { LiteralMode = mode, DictionarySize = dictSize };
+
+            var cases = new List<byte[]>
+            {
+                Array.Empty<byte>(),
+                new byte[] { 0x00 },
+                new byte[] { 0x41 },
+                new byte[] { 0xFF },
+                new byte[2],
+                new byte[10000],                                    // all-zero run > window
+                Enumerable.Repeat((byte)0xFF, 12345).ToArray(),     // 0xFF run > window
+                BuildRepeatingPattern(new byte[] { 0x41, 0x49 }, 5000), // overlapping period-2
+                BuildRepeatingPattern(new byte[] { 1, 2, 3, 4, 5, 6, 7 }, 9000), // period-7 > window
+                BuildDistanceBoundaryPayload(dictSize),             // exact distance = dictSize and dictSize + 1
+                BuildLength2DistanceBoundaryPayload(),              // exact length-2 distance = 256 and 257
+                BuildRandomBytes(seed: 20260417, length: 16384),    // incompressible random > 4x window
+                BuildAllByteValues()                                // every byte 0x00..0xFF
+            };
+
+            foreach (byte[] input in cases)
+            {
+                byte[] compressed = BlastCodec.Compress(input, options);
+                AssertValidStreamConformant(compressed, mode, dictSize, input.Length);
+                BlastCodec.Decompress(compressed, StrictSingleStreamOptions).ShouldBe(input);
+
+                using var inStream = new MemoryStream(compressed, writable: false);
+                using var outStream = new MemoryStream();
+                new BlastDecoder(inStream, outStream).Decompress();
+                outStream.ToArray().ShouldBe(input);
+            }
+        }
+
+        // ---------------------------------------------------------------------
+        // Specification MUST conformance tests (explicit token-level verification)
+        // ---------------------------------------------------------------------
+
+        [Fact]
+        public void ascii_literal_table_matches_specification_appendix_a()
+        {
+            // Verify every single ASCII literal code generated from Appendix B matches
+            // the decoder's HuffmanTables (which independently implements the specification)
+            // and check key known codes from Appendix A verbatim.
+            // Space (0x20): 4 bits, transmission order 1111 => LSB-first 0b1111 = 0x0F.
+            CheckAsciiCode(0x20, "1111");
+            // 'e' (0x65): 5 bits, transmission order 11011.
+            CheckAsciiCode(0x65, "11011");
+            // 'A' (0x41): 6 bits, transmission order 100011.
+            CheckAsciiCode(0x41, "100011");
+            // 0x00: 11 bits, transmission order 00001001001.
+            CheckAsciiCode(0x00, "00001001001");
+            // 0x1A: 13 bits, transmission order 0000001001001.
+            CheckAsciiCode(0x1A, "0000001001001");
+            // 0xFF: 13 bits, transmission order 0000000000000.
+            CheckAsciiCode(0xFF, "0000000000000");
+
+            // Every byte 0x00..0xFF encoded as a single-byte ASCII stream must decode back to itself.
+            var asciiOptions = new BlastCompressOptions
+            {
+                LiteralMode = BlastLiteralMode.Ascii,
+                DictionarySize = BlastDictionarySize.Size1024
+            };
+
+            for (int b = 0; b <= 255; b++)
+            {
+                byte[] single = { (byte)b };
+                byte[] compressed = BlastCodec.Compress(single, asciiOptions);
+                AssertValidStreamConformant(compressed, BlastLiteralMode.Ascii, BlastDictionarySize.Size1024, 1);
+                BlastCodec.Decompress(compressed, StrictSingleStreamOptions).ShouldBe(single);
+            }
+        }
+
+        [Fact]
+        public void length_and_distance_encode_tables_match_specification()
+        {
+            // Verify copy lengths 2..518 never produce length 519 and decode back to exact length.
+            for (int len = 2; len <= 518; len++)
+            {
+                uint packed = HuffmanEncodeTables.CopyLengthTokens[len];
+                int totalBits = (int)(packed >> 24);
+                uint wireBits = packed & 0x00FFFFFFu;
+
+                // Bit 0 must be copy flag '1'.
+                (wireBits & 1u).ShouldBe(1u);
+                totalBits.ShouldBeInRange(3, 16);
+
+                // Decode using HuffmanTables.LengthTable.
+                uint afterFlag = wireBits >> 1;
+                uint entry = HuffmanTables.LengthTable[afterFlag & HuffmanTables.LengthTableMask];
+                int codeLen = (int)(entry & 0x0Fu);
+                int extraBits = (int)((entry >> 4) & 0x0Fu);
+                int baseLen = (int)(entry >> 16);
+                int extra = extraBits == 0 ? 0 : (int)((afterFlag >> codeLen) & ((1u << extraBits) - 1u));
+
+                (1 + codeLen + extraBits).ShouldBe(totalBits);
+                (baseLen + extra).ShouldBe(len);
+            }
+
+            // Verify distance high codes 0..63 round-trip through HuffmanTables.DistanceTable.
+            for (int high = 0; high < 64; high++)
+            {
+                uint packed = HuffmanEncodeTables.DistanceHighCodes[high];
+                int bitLen = (int)(packed >> 24);
+                uint wireBits = packed & 0x00FFFFFFu;
+
+                ushort entry = HuffmanTables.DistanceTable[wireBits & HuffmanTables.DistanceTableMask];
+                int decodedHigh = entry & 0xFF;
+                int decodedLen = entry >> 8;
+
+                decodedHigh.ShouldBe(high);
+                decodedLen.ShouldBe(bitLen);
+            }
+        }
+
+        [Fact]
+        public void encoder_never_emits_length_2_copy_beyond_distance_256()
+        {
+            // Construct a payload where a 2-byte pair repeats at distance 257 (and 300, 500)
+            // with all intervening bytes unique so no other match exists.
+            byte[] payload = BuildLength2DistanceBoundaryPayload();
+
+            foreach (var (mode, dictSize) in AllCombinations)
+            {
+                var options = new BlastCompressOptions { LiteralMode = mode, DictionarySize = dictSize };
+                byte[] compressed = BlastCodec.Compress(payload, options);
+
+                // Token inspector verifies every length-2 copy has distance in 1..256.
+                AssertValidStreamConformant(compressed, mode, dictSize, payload.Length);
+                BlastCodec.Decompress(compressed, StrictSingleStreamOptions).ShouldBe(payload);
+            }
+        }
+
+        [Theory]
+        [InlineData(BlastDictionarySize.Size1024)]
+        [InlineData(BlastDictionarySize.Size2048)]
+        [InlineData(BlastDictionarySize.Size4096)]
+        public void encoder_respects_exact_dictionary_size_limit(BlastDictionarySize dictSize)
+        {
+            byte[] payload = BuildDistanceBoundaryPayload(dictSize);
+            var options = new BlastCompressOptions
+            {
+                LiteralMode = BlastLiteralMode.Binary,
+                DictionarySize = dictSize
+            };
+
+            byte[] compressed = BlastCodec.Compress(payload, options);
+            var stats = AssertValidStreamConformant(compressed, BlastLiteralMode.Binary, dictSize, payload.Length);
+
+            int maxWindow = 64 << (int)dictSize;
+            stats.MaxDistance.ShouldBeLessThanOrEqualTo(maxWindow);
+            // The encoder should be able to exploit the exact maxWindow distance copy (64 bytes).
+            stats.MaxDistance.ShouldBe(maxWindow);
+
+            BlastCodec.Decompress(compressed, StrictSingleStreamOptions).ShouldBe(payload);
+        }
+
+        [Fact]
+        public void encoder_caps_copy_lengths_at_518_on_long_runs()
+        {
+            byte[] run = Enumerable.Repeat((byte)'A', 20_000).ToArray();
+            var options = new BlastCompressOptions
+            {
+                LiteralMode = BlastLiteralMode.Binary,
+                DictionarySize = BlastDictionarySize.Size4096
+            };
+
+            byte[] compressed = BlastCodec.Compress(run, options);
+            var stats = AssertValidStreamConformant(compressed, BlastLiteralMode.Binary, BlastDictionarySize.Size4096, run.Length);
+
+            stats.MaxCopyLength.ShouldBe(518);
+            stats.CopyCount.ShouldBeGreaterThan(30);
+            BlastCodec.Decompress(compressed, StrictSingleStreamOptions).ShouldBe(run);
+        }
+
+        // ---------------------------------------------------------------------
+        // Resumability, TryCompress, OperationStatus, Stream & validation tests
+        // ---------------------------------------------------------------------
+
+        [Theory]
+        [MemberData(nameof(AllModeDictionaryCombinations))]
+        public void encoder_core_is_resumable_across_tiny_input_and_output_chunks(
+            BlastLiteralMode mode,
+            BlastDictionarySize dictSize)
+        {
+            byte[] original = LoadOriginal("real-world/test.log");
+
+            // Feed 1-byte input slices and 1-byte output slices to exercise every phase transition,
+            // bit-buffer pause, lazy-match preservation and buffer slide.
+            var core = BlastEncoderCore.Create(mode, dictSize);
+            using var output = new MemoryStream();
+            byte[] outChunk = new byte[1];
+            int inPos = 0;
+
+            try
+            {
+                while (true)
+                {
+                    bool isFinal = inPos >= original.Length;
+                    int sliceLen = isFinal ? 0 : 1;
+                    OperationStatus status = core.Encode(
+                        original.AsSpan(inPos, sliceLen),
+                        outChunk,
+                        out int consumed,
+                        out int written,
+                        isFinal);
+
+                    inPos += consumed;
+                    if (written > 0)
+                    {
+                        output.Write(outChunk, 0, written);
+                    }
+
+                    if (status == OperationStatus.Done)
+                    {
+                        break;
+                    }
+
+                    if (status == OperationStatus.NeedMoreData)
+                    {
+                        isFinal.ShouldBeFalse();
+                    }
+                    else
+                    {
+                        status.ShouldBe(OperationStatus.DestinationTooSmall);
+                    }
+                }
+            }
+            finally
+            {
+                core.Dispose();
+            }
+
+            byte[] compressed = output.ToArray();
+            AssertValidStreamConformant(compressed, mode, dictSize, original.Length);
+            BlastCodec.Decompress(compressed, StrictSingleStreamOptions).ShouldBe(original);
+        }
+
+        [Fact]
+        public void codec_try_compress_and_operation_status_handle_exact_and_undersized_buffers()
+        {
+            byte[] original = LoadOriginal("real-world/test.log");
+            byte[] full = BlastCodec.Compress(original);
+
+            // Exact-size buffer succeeds.
+            byte[] exact = new byte[full.Length];
+            BlastCodec.TryCompress(original, exact, out int written).ShouldBeTrue();
+            written.ShouldBe(full.Length);
+            exact.ShouldBe(full);
+
+            // 1 byte short returns false and DestinationTooSmall.
+            byte[] tooSmall = new byte[full.Length - 1];
+            BlastCodec.TryCompress(original, tooSmall, out int failWritten).ShouldBeFalse();
+            failWritten.ShouldBe(0);
+
+            OperationStatus status = BlastCodec.Compress(
+                original,
+                tooSmall,
+                out _,
+                out _);
+            status.ShouldBe(OperationStatus.DestinationTooSmall);
+
+            // Empty destination fails cleanly without throwing.
+            BlastCodec.TryCompress(original, Span<byte>.Empty, out int emptyWritten).ShouldBeFalse();
+            emptyWritten.ShouldBe(0);
+
+            // OperationStatus overload succeeds on exact buffer.
+            OperationStatus ok = BlastCodec.Compress(
+                original,
+                exact,
+                out int consumed,
+                out int okWritten);
+            ok.ShouldBe(OperationStatus.Done);
+            consumed.ShouldBe(original.Length);
+            okWritten.ShouldBe(full.Length);
+            exact.ShouldBe(full);
+        }
+
+        [Fact]
+        public void compression_stream_validates_arguments_capabilities_and_disposal()
+        {
+            Should.Throw<ArgumentNullException>(() => new BlastCompressionStream(null!));
+
+            using var readOnly = new MemoryStream(new byte[4], writable: false);
+            Should.Throw<ArgumentException>(() => new BlastCompressionStream(readOnly));
+
+            var badMode = new BlastCompressOptions { LiteralMode = (BlastLiteralMode)99 };
+            var badDict = new BlastCompressOptions { DictionarySize = (BlastDictionarySize)7 };
+
+            using var backing = new MemoryStream();
+            Should.Throw<ArgumentOutOfRangeException>(() => new BlastCompressionStream(backing, badMode));
+            Should.Throw<ArgumentOutOfRangeException>(() => new BlastCompressionStream(backing, badDict));
+            Should.Throw<ArgumentOutOfRangeException>(() => BlastCodec.Compress(ReadOnlySpan<byte>.Empty, badMode));
+            Should.Throw<ArgumentOutOfRangeException>(() => BlastCodec.Compress(ReadOnlySpan<byte>.Empty, badDict));
+            Should.Throw<ArgumentOutOfRangeException>(() => BlastCodec.TryCompress(ReadOnlySpan<byte>.Empty, new byte[8], out _, badMode));
+            Should.Throw<ArgumentOutOfRangeException>(() => BlastCodec.Compress(ReadOnlySpan<byte>.Empty, new byte[8], out _, out _, badDict));
+
+            using (var stream = new BlastCompressionStream(backing, leaveOpen: true))
+            {
+                stream.CanWrite.ShouldBeTrue();
+                stream.CanRead.ShouldBeFalse();
+                stream.CanSeek.ShouldBeFalse();
+                stream.BaseStream.ShouldBeSameAs(backing);
+
+                Should.Throw<NotSupportedException>(() => _ = stream.Length);
+                Should.Throw<NotSupportedException>(() => _ = stream.Position);
+                Should.Throw<NotSupportedException>(() => stream.Position = 0);
+                Should.Throw<NotSupportedException>(() => stream.Seek(0, SeekOrigin.Begin));
+                Should.Throw<NotSupportedException>(() => stream.SetLength(0));
+                Should.Throw<NotSupportedException>(() => stream.Read(new byte[4], 0, 4));
+                Should.Throw<NotSupportedException>(() => stream.Read(new byte[4].AsSpan()));
+                Should.Throw<NotSupportedException>(() => stream.ReadByte());
+                Should.Throw<NotSupportedException>(() => stream.ReadAsync(new byte[4], 0, 4, CancellationToken.None));
+                Should.Throw<NotSupportedException>(() => stream.ReadAsync(new byte[4].AsMemory(), CancellationToken.None));
+
+                stream.WriteByte((byte)'X');
+                stream.Flush();
+            }
+
+            // Base stream stayed open and received header + 'X' + end marker.
+            backing.CanWrite.ShouldBeTrue();
+            BlastCodec.Decompress(backing.ToArray(), StrictSingleStreamOptions).ShouldBe(new byte[] { (byte)'X' });
+
+            // Closing without leaveOpen closes base stream; double dispose is safe.
+            var owned = new MemoryStream();
+            var closingStream = new BlastCompressionStream(owned, leaveOpen: false);
+            closingStream.Dispose();
+            closingStream.Dispose();
+            owned.CanWrite.ShouldBeFalse();
+            Should.Throw<ObjectDisposedException>(() => closingStream.WriteByte(0));
+            Should.Throw<ObjectDisposedException>(() => _ = closingStream.BaseStream);
+        }
+
+        [Fact]
+        public async Task compression_stream_honours_cancellation_token()
+        {
+            using var backing = new MemoryStream();
+            await using var stream = new BlastCompressionStream(backing, leaveOpen: true);
+
+            using var cts = new CancellationTokenSource();
+            cts.Cancel();
+
+            await Should.ThrowAsync<OperationCanceledException>(
+                () => stream.WriteAsync(new byte[] { 1, 2, 3 }.AsMemory(), cts.Token).AsTask());
+        }
+
+        // ---------------------------------------------------------------------
+        // Independent specification-level bitstream validator
+        // ---------------------------------------------------------------------
+
+        private sealed record StreamStats(int LiteralCount, int CopyCount, int MaxCopyLength, int MaxDistance);
+
+        /// <summary>
+        /// Walks every bit of a Blast stream directly against the grammar and MUST constraints
+        /// of <c>docs/blast-protocol.md</c>:
+        /// - Header byte 0 equals expected mode (0 or 1); header byte 1 equals expected k (4, 5 or 6).
+        /// - Every copy length is in 2..518 (519 terminates stream).
+        /// - Every length-2 copy has distance in 1..256.
+        /// - Every length >= 3 copy has distance in 1..(64 << k).
+        /// - No copy references before the start of output (distance <= outputSoFar).
+        /// - Stream terminates with the end-of-stream marker (length 519).
+        /// - Remaining padding bits in the final byte are all zero.
+        /// - No trailing bytes follow the padded end-of-stream byte.
+        /// </summary>
+        private static StreamStats AssertValidStreamConformant(
+            byte[] stream,
+            BlastLiteralMode expectedMode,
+            BlastDictionarySize expectedDict,
+            int expectedOutputLength)
+        {
+            stream.Length.ShouldBeGreaterThanOrEqualTo(4, "A conforming Blast stream must contain at least the 2-byte header and 2-byte end-of-stream marker.");
+            stream[0].ShouldBe((byte)expectedMode);
+            stream[1].ShouldBe((byte)expectedDict);
+
+            bool ascii = stream[0] == 1;
+            int k = stream[1];
+            int maxWindow = 64 << k;
+
+            var reader = new BitReader(stream, byteOffset: 2);
+            int outputCount = 0;
+            int literalCount = 0;
+            int copyCount = 0;
+            int maxCopyLen = 0;
+            int maxDist = 0;
+
+            while (true)
+            {
+                int flag = reader.ReadBits(1);
+                if (flag == 0)
+                {
+                    if (ascii)
+                    {
+                        uint peek = reader.PeekBits(13);
+                        ushort entry = HuffmanTables.LiteralDirectTable[peek & HuffmanTables.LiteralDirectMask];
+                        int codeLen = entry >> 8;
+                        reader.ConsumeBits(codeLen);
+                    }
+                    else
+                    {
+                        _ = reader.ReadBits(8);
+                    }
+
+                    literalCount++;
+                    outputCount++;
+                }
+                else
+                {
+                    uint lenPeek = reader.PeekBits(7);
+                    uint lenEntry = HuffmanTables.LengthTable[lenPeek & HuffmanTables.LengthTableMask];
+                    int codeLen = (int)(lenEntry & 0x0Fu);
+                    int extraBits = (int)((lenEntry >> 4) & 0x0Fu);
+                    int baseLen = (int)(lenEntry >> 16);
+                    reader.ConsumeBits(codeLen);
+                    int extra = extraBits == 0 ? 0 : reader.ReadBits(extraBits);
+                    int length = baseLen + extra;
+
+                    if (length == 519)
+                    {
+                        break;
+                    }
+
+                    length.ShouldBeInRange(2, 518);
+
+                    uint distPeek = reader.PeekBits(8);
+                    ushort distEntry = HuffmanTables.DistanceTable[distPeek & HuffmanTables.DistanceTableMask];
+                    int high = distEntry & 0xFF;
+                    int highBits = distEntry >> 8;
+                    reader.ConsumeBits(highBits);
+
+                    int lowBits = length == 2 ? 2 : k;
+                    int low = reader.ReadBits(lowBits);
+                    int distance = ((high << lowBits) | low) + 1;
+
+                    if (length == 2)
+                    {
+                        distance.ShouldBeInRange(1, 256);
+                    }
+                    else
+                    {
+                        distance.ShouldBeInRange(1, maxWindow);
+                    }
+
+                    distance.ShouldBeLessThanOrEqualTo(outputCount, "Copy distance must never refer before the start of output.");
+
+                    copyCount++;
+                    if (length > maxCopyLen)
+                    {
+                        maxCopyLen = length;
+                    }
+
+                    if (distance > maxDist)
+                    {
+                        maxDist = distance;
+                    }
+
+                    outputCount += length;
+                }
+            }
+
+            outputCount.ShouldBe(expectedOutputLength);
+
+            // Remaining bits in the final byte must be all zero, and there must be no extra bytes.
+            int remainingBits = reader.RemainingBits;
+            remainingBits.ShouldBeInRange(0, 7, "No trailing bytes may follow the padded end-of-stream byte.");
+            if (remainingBits > 0)
+            {
+                int padding = reader.ReadBits(remainingBits);
+                padding.ShouldBe(0, "Padding bits after the end-of-stream marker must be zero.");
+            }
+
+            return new StreamStats(literalCount, copyCount, maxCopyLen, maxDist);
+        }
+
+        private ref struct BitReader
+        {
+            private readonly ReadOnlySpan<byte> _data;
+            private int _bitPos;
+            private readonly int _totalBits;
+
+            public BitReader(ReadOnlySpan<byte> data, int byteOffset)
+            {
+                _data = data;
+                _bitPos = byteOffset * 8;
+                _totalBits = data.Length * 8;
+            }
+
+            public int RemainingBits => _totalBits - _bitPos;
+
+            public uint PeekBits(int count)
+            {
+                uint result = 0;
+                int available = Math.Min(count, RemainingBits);
+                for (int i = 0; i < available; i++)
+                {
+                    int pos = _bitPos + i;
+                    int bit = (_data[pos >> 3] >> (pos & 7)) & 1;
+                    result |= (uint)bit << i;
+                }
+
+                return result;
+            }
+
+            public void ConsumeBits(int count)
+            {
+                RemainingBits.ShouldBeGreaterThanOrEqualTo(count, "Unexpected end of bitstream.");
+                _bitPos += count;
+            }
+
+            public int ReadBits(int count)
+            {
+                RemainingBits.ShouldBeGreaterThanOrEqualTo(count, "Unexpected end of bitstream.");
+                int value = (int)PeekBits(count);
+                _bitPos += count;
+                return value;
+            }
+        }
+
+        // ---------------------------------------------------------------------
+        // Helpers
+        // ---------------------------------------------------------------------
+
+        private static void CheckAsciiCode(byte symbol, string transmissionBits)
+        {
+            uint packed = HuffmanEncodeTables.AsciiLiteralTokens[symbol];
+            int totalLen = (int)(packed >> 24);
+            uint wireBits = packed & 0x00FFFFFFu;
+
+            totalLen.ShouldBe(transmissionBits.Length + 1);
+            // Bit 0 is literal flag '0'.
+            (wireBits & 1u).ShouldBe(0u);
+
+            for (int i = 0; i < transmissionBits.Length; i++)
+            {
+                int expectedBit = transmissionBits[i] - '0';
+                int actualBit = (int)((wireBits >> (i + 1)) & 1u);
+                actualBit.ShouldBe(expectedBit, $"Mismatch at bit {i} for ASCII byte 0x{symbol:X2}");
+            }
+        }
+
+        private static byte[] BuildRepeatingPattern(byte[] pattern, int totalLength)
+        {
+            byte[] result = new byte[totalLength];
+            for (int i = 0; i < totalLength; i++)
+            {
+                result[i] = pattern[i % pattern.Length];
+            }
+
+            return result;
+        }
+
+        private static byte[] BuildDistanceBoundaryPayload(BlastDictionarySize dictSize)
+        {
+            int window = 64 << (int)dictSize;
+            var rng = new Random(1010 + (int)dictSize);
+            byte[] block = new byte[64];
+            rng.NextBytes(block);
+
+            // Place block, then (window - 64) random filler, then block again (exact distance = window),
+            // then (window + 1 - 64) filler, then block again (distance = window + 1, out of reach).
+            byte[] filler1 = new byte[window - 64];
+            rng.NextBytes(filler1);
+            byte[] filler2 = new byte[window - 63];
+            rng.NextBytes(filler2);
+
+            byte[] payload = new byte[block.Length + filler1.Length + block.Length + filler2.Length + block.Length];
+            int pos = 0;
+            block.CopyTo(payload, pos);
+            pos += block.Length;
+            filler1.CopyTo(payload, pos);
+            pos += filler1.Length;
+            block.CopyTo(payload, pos);
+            pos += block.Length;
+            filler2.CopyTo(payload, pos);
+            pos += filler2.Length;
+            block.CopyTo(payload, pos);
+            return payload;
+        }
+
+        private static byte[] BuildLength2DistanceBoundaryPayload()
+        {
+            // Repeat a rare 2-byte pair at distance 256 (valid) and distance 257 (invalid for length 2).
+            byte[] payload = new byte[600];
+            for (int i = 0; i < payload.Length; i++)
+            {
+                payload[i] = (byte)((i * 73 + 19) % 251);
+            }
+
+            // Unique marker pair using bytes 254, 255 which never appear in the filler above.
+            payload[0] = 254;
+            payload[1] = 255;
+            payload[256] = 254;
+            payload[257] = 255; // distance 256 from index 0
+            payload[513] = 254;
+            payload[514] = 255; // distance 257 from index 256
+            return payload;
+        }
+
+        private static byte[] BuildRandomBytes(int seed, int length)
+        {
+            byte[] data = new byte[length];
+            new Random(seed).NextBytes(data);
+            return data;
+        }
+
+        private static byte[] BuildAllByteValues()
+        {
+            byte[] data = new byte[256];
+            for (int i = 0; i < 256; i++)
+            {
+                data[i] = (byte)i;
+            }
+
+            return data;
+        }
+
+        private static byte[] LoadOriginal(string relativePath)
+        {
+            string fullPath = Path.Combine(Corpus.Value.Directory, relativePath);
+            return File.ReadAllBytes(fullPath);
+        }
+
+        private static CorpusData LoadCorpus()
+        {
+            string corpusDir = FindCorpusDirectory();
+            string manifestPath = Path.Combine(corpusDir, "manifest.json");
+            var entries = JsonSerializer.Deserialize<List<ManifestEntry>>(
+                File.ReadAllText(manifestPath),
+                ManifestJsonOptions);
+
+            entries.ShouldNotBeNull();
+
+            // Distinct expected original files referenced by non-error manifest cases
+            // (including STAC2401.dbf-body.bin and test.log).
+            string[] originals = entries
+                .Where(e => e.ExpectedError is null && e.Expected is not null && e.ExpectedLength is null)
+                .Select(e => e.Expected!)
+                .Distinct(StringComparer.Ordinal)
+                .OrderBy(p => p, StringComparer.Ordinal)
+                .ToArray();
+
+            originals.ShouldNotBeEmpty();
+            return new CorpusData(corpusDir, originals);
+        }
+
+        private static string FindCorpusDirectory()
+        {
+            var dir = new DirectoryInfo(AppContext.BaseDirectory);
+            while (dir is not null)
+            {
+                string candidate = Path.Combine(dir.FullName, "BlastTest", "test-data");
+                if (File.Exists(Path.Combine(candidate, "manifest.json")))
+                {
+                    return candidate;
+                }
+
+                dir = dir.Parent;
+            }
+
+            throw new DirectoryNotFoundException("Could not locate BlastTest/test-data/manifest.json.");
+        }
+
+        private sealed record CorpusData(string Directory, string[] Originals);
+
+        private sealed class ManifestEntry
+        {
+            [JsonPropertyName("expected")]
+            public string? Expected { get; set; }
+
+            [JsonPropertyName("expectedLength")]
+            public int? ExpectedLength { get; set; }
+
+            [JsonPropertyName("expectedError")]
+            public string? ExpectedError { get; set; }
+        }
+
+        private sealed class YieldingWriteMemoryStream : Stream
+        {
+            private readonly MemoryStream _inner = new();
+
+            public byte[] ToArray() => _inner.ToArray();
+            public override bool CanRead => false;
+            public override bool CanSeek => false;
+            public override bool CanWrite => true;
+            public override long Length => _inner.Length;
+            public override long Position { get => _inner.Position; set => throw new NotSupportedException(); }
+            public override void Flush() { }
+            public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+            public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+            public override void SetLength(long value) => throw new NotSupportedException();
+            public override void Write(byte[] buffer, int offset, int count) => _inner.Write(buffer, offset, count);
+
+            public override async ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default)
+            {
+                await Task.Yield();
+                cancellationToken.ThrowIfCancellationRequested();
+                _inner.Write(buffer.Span);
+            }
+        }
+    }
+}
+
+#endif

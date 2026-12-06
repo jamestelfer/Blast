@@ -41,11 +41,15 @@ namespace BlastTests
             new[]
             {
                 "Blast.BlastCodec",
+                "Blast.BlastCompressOptions",
+                "Blast.BlastCompressionStream",
                 "Blast.BlastDecoder",
                 "Blast.BlastDecompressOptions",
                 "Blast.BlastDecompressionStream",
+                "Blast.BlastDictionarySize",
                 "Blast.BlastException",
-                "Blast.BlastInputFormat"
+                "Blast.BlastInputFormat",
+                "Blast.BlastLiteralMode"
             };
 #endif
 
@@ -174,9 +178,112 @@ namespace BlastTests
                 expectedAbstract: true,
                 expectedMembers: new[]
                 {
+                    "method public static System.Boolean TryCompress(System.ReadOnlySpan`1[System.Byte] source, System.Span`1[System.Byte] destination, System.Int32& bytesWritten, Blast.BlastCompressOptions options)",
                     "method public static System.Boolean TryDecompress(System.ReadOnlySpan`1[System.Byte] source, System.Span`1[System.Byte] destination, System.Int32& bytesWritten, Blast.BlastDecompressOptions options)",
+                    "method public static System.Buffers.OperationStatus Compress(System.ReadOnlySpan`1[System.Byte] source, System.Span`1[System.Byte] destination, System.Int32& bytesConsumed, System.Int32& bytesWritten, Blast.BlastCompressOptions options)",
                     "method public static System.Buffers.OperationStatus Decompress(System.ReadOnlySpan`1[System.Byte] source, System.Span`1[System.Byte] destination, System.Int32& bytesConsumed, System.Int32& bytesWritten, Blast.BlastDecompressOptions options)",
+                    "method public static System.Byte[] Compress(System.ReadOnlySpan`1[System.Byte] source, Blast.BlastCompressOptions options)",
                     "method public static System.Byte[] Decompress(System.ReadOnlySpan`1[System.Byte] source, Blast.BlastDecompressOptions options)"
+                });
+        }
+
+        [Fact]
+        public void blast_literal_mode_public_surface_is_pinned()
+        {
+            Type type = typeof(BlastLiteralMode);
+            type.Namespace.ShouldBe("Blast");
+            type.IsPublic.ShouldBeTrue();
+            type.IsEnum.ShouldBeTrue();
+            Enum.GetUnderlyingType(type).ShouldBe(typeof(int));
+
+            string[] members = Enum.GetNames(type)
+                .Select(name => $"{name} = {Convert.ToInt32(Enum.Parse(type, name), CultureInfo.InvariantCulture)}")
+                .OrderBy(s => s, StringComparer.Ordinal)
+                .ToArray();
+
+            members.ShouldBe(new[]
+            {
+                "Ascii = 1",
+                "Binary = 0"
+            });
+        }
+
+        [Fact]
+        public void blast_dictionary_size_public_surface_is_pinned()
+        {
+            Type type = typeof(BlastDictionarySize);
+            type.Namespace.ShouldBe("Blast");
+            type.IsPublic.ShouldBeTrue();
+            type.IsEnum.ShouldBeTrue();
+            Enum.GetUnderlyingType(type).ShouldBe(typeof(int));
+
+            string[] members = Enum.GetNames(type)
+                .Select(name => $"{name} = {Convert.ToInt32(Enum.Parse(type, name), CultureInfo.InvariantCulture)}")
+                .OrderBy(s => s, StringComparer.Ordinal)
+                .ToArray();
+
+            members.ShouldBe(new[]
+            {
+                "Size1024 = 4",
+                "Size2048 = 5",
+                "Size4096 = 6"
+            });
+        }
+
+        [Fact]
+        public void blast_compress_options_public_surface_is_pinned()
+        {
+            AssertPublicSurface(
+                typeof(BlastCompressOptions),
+                expectedBaseType: typeof(object),
+                expectedSealed: true,
+                expectedAbstract: false,
+                expectedMembers: new[]
+                {
+                    "ctor public .ctor()",
+                    "method public Blast.BlastDictionarySize get_DictionarySize()",
+                    "method public Blast.BlastLiteralMode get_LiteralMode()",
+                    "method public System.Void set_DictionarySize(Blast.BlastDictionarySize value)",
+                    "method public System.Void set_LiteralMode(Blast.BlastLiteralMode value)",
+                    "method public static Blast.BlastCompressOptions get_Default()"
+                });
+        }
+
+        [Fact]
+        public void blast_compression_stream_public_surface_is_pinned()
+        {
+            AssertPublicSurface(
+                typeof(BlastCompressionStream),
+                expectedBaseType: typeof(Stream),
+                expectedSealed: true,
+                expectedAbstract: false,
+                expectedMembers: new[]
+                {
+                    "ctor public .ctor(System.IO.Stream stream, Blast.BlastCompressOptions options, System.Boolean leaveOpen)",
+                    "ctor public .ctor(System.IO.Stream stream, System.Boolean leaveOpen)",
+                    "method protected System.Void Dispose(System.Boolean disposing)",
+                    "method public System.Boolean get_CanRead()",
+                    "method public System.Boolean get_CanSeek()",
+                    "method public System.Boolean get_CanWrite()",
+                    "method public System.IO.Stream get_BaseStream()",
+                    "method public System.Int32 Read(System.Byte[] buffer, System.Int32 offset, System.Int32 count)",
+                    "method public System.Int32 Read(System.Span`1[System.Byte] buffer)",
+                    "method public System.Int32 ReadByte()",
+                    "method public System.Int64 Seek(System.Int64 offset, System.IO.SeekOrigin origin)",
+                    "method public System.Int64 get_Length()",
+                    "method public System.Int64 get_Position()",
+                    "method public System.Threading.Tasks.Task FlushAsync(System.Threading.CancellationToken cancellationToken)",
+                    "method public System.Threading.Tasks.Task WriteAsync(System.Byte[] buffer, System.Int32 offset, System.Int32 count, System.Threading.CancellationToken cancellationToken)",
+                    "method public System.Threading.Tasks.Task`1[System.Int32] ReadAsync(System.Byte[] buffer, System.Int32 offset, System.Int32 count, System.Threading.CancellationToken cancellationToken)",
+                    "method public System.Threading.Tasks.ValueTask DisposeAsync()",
+                    "method public System.Threading.Tasks.ValueTask WriteAsync(System.ReadOnlyMemory`1[System.Byte] buffer, System.Threading.CancellationToken cancellationToken)",
+                    "method public System.Threading.Tasks.ValueTask`1[System.Int32] ReadAsync(System.Memory`1[System.Byte] buffer, System.Threading.CancellationToken cancellationToken)",
+                    "method public System.Void Flush()",
+                    "method public System.Void SetLength(System.Int64 value)",
+                    "method public System.Void Write(System.Byte[] buffer, System.Int32 offset, System.Int32 count)",
+                    "method public System.Void Write(System.ReadOnlySpan`1[System.Byte] buffer)",
+                    "method public System.Void WriteByte(System.Byte value)",
+                    "method public System.Void set_Position(System.Int64 value)"
                 });
         }
 
@@ -244,6 +351,8 @@ namespace BlastTests
 #if !BLAST_NETSTANDARD20
             typeof(DbcHeaderReader).IsNotPublic.ShouldBeTrue();
             typeof(DbcErrorReason).IsNotPublic.ShouldBeTrue();
+            typeof(BlastEncoderCore).IsNotPublic.ShouldBeTrue();
+            typeof(HuffmanEncodeTables).IsNotPublic.ShouldBeTrue();
 #endif
         }
 
