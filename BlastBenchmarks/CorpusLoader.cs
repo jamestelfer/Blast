@@ -19,20 +19,23 @@ internal static class CorpusLoader
     private static readonly Lazy<CorpusManifest> CachedManifest = new(LoadManifest);
 
     /// <summary>
+    /// Returns the expected decompressed output size in bytes for a corpus case
+    /// without reading its compressed payload into memory.
+    /// </summary>
+    public static int GetDecompressedLength(string caseId)
+    {
+        var manifest = CachedManifest.Value;
+        var entry = GetBenchmarkEntry(manifest, caseId);
+        return ResolveExpectedLength(manifest.Directory, entry);
+    }
+
+    /// <summary>
     /// Loads a corpus case by its manifest identifier into memory.
     /// </summary>
     public static CorpusCase LoadCase(string caseId)
     {
         var manifest = CachedManifest.Value;
-        if (!manifest.ById.TryGetValue(caseId, out var entry))
-        {
-            throw new KeyNotFoundException($"Corpus case '{caseId}' was not found in manifest.json.");
-        }
-
-        if (entry.ExpectedError is not null)
-        {
-            throw new InvalidOperationException($"Corpus case '{caseId}' is an error case and cannot be benchmarked.");
-        }
+        var entry = GetBenchmarkEntry(manifest, caseId);
 
         var compressedPath = Path.Combine(manifest.Directory, entry.Compressed);
         byte[] rawCompressed = File.ReadAllBytes(compressedPath);
@@ -43,12 +46,22 @@ internal static class CorpusLoader
 
         int expectedLength = ResolveExpectedLength(manifest.Directory, entry);
 
-        return new CorpusCase(
-            entry.Id,
-            compressed,
-            expectedLength,
-            entry.Mode,
-            entry.DictionarySize?.ToString() ?? string.Empty);
+        return new CorpusCase(entry.Id, compressed, expectedLength);
+    }
+
+    private static CorpusManifestEntry GetBenchmarkEntry(CorpusManifest manifest, string caseId)
+    {
+        if (!manifest.ById.TryGetValue(caseId, out var entry))
+        {
+            throw new KeyNotFoundException($"Corpus case '{caseId}' was not found in manifest.json.");
+        }
+
+        if (entry.ExpectedError is not null)
+        {
+            throw new InvalidOperationException($"Corpus case '{caseId}' is an error case and cannot be benchmarked.");
+        }
+
+        return entry;
     }
 
     private static int ResolveExpectedLength(string corpusDir, CorpusManifestEntry entry)
@@ -153,12 +166,6 @@ internal static class CorpusLoader
 
         [JsonPropertyName("expectedError")]
         public string? ExpectedError { get; set; }
-
-        [JsonPropertyName("mode")]
-        public string Mode { get; set; } = string.Empty;
-
-        [JsonPropertyName("dictionarySize")]
-        public object? DictionarySize { get; set; }
     }
 }
 
@@ -168,6 +175,4 @@ internal static class CorpusLoader
 internal sealed record CorpusCase(
     string Id,
     byte[] CompressedBytes,
-    int DecompressedBytes,
-    string Mode,
-    string DictionarySize);
+    int DecompressedBytes);

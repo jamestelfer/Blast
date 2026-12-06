@@ -12,17 +12,19 @@ This document records the baseline decompression throughput and allocation measu
 | .NET Runtime | .NET 10.0.15 (`10.0.1526.53008`), Arm64 RyuJIT `armv8.0-a`, Concurrent Workstation GC |
 | BenchmarkDotNet | 0.15.8 |
 | Library target | `netstandard2.0` (`Blast/Blast.csproj`) |
-| Primary baseline commit | `bc1b7d69da4976d5bb16109403c77c9f41b8ee2a` (`issue-20-no-end-marker`, includes the per-symbol end-of-input check from #20) |
-| Reference `master` commit | `983d061da380c96003f2712e7ecaae8ac95947ae` (`master`, before #20) |
+| Primary baseline commit | `c34e3378af549c791452754a9586b0e1abd043a1` (`issue-20-no-end-marker`, end-of-input check on the refill slow path and direct binary/ASCII literal dispatch) |
+| Reference `master` commit | `983d061da380c96003f2712e7ecaae8ac95947ae` (`master`, prior to #20) |
 
 ## Benchmark methodology
 
 - **Inputs:** 16 cases selected from `BlastTest/test-data/manifest.json`, covering small (`real-world-test-log`, 6,932 B), medium (`lorem-medium.*`, 65,651 B; `random-64k.*`, 65,536 B; `run-100k.binary-4096`, 100,000 B), medium-large (`mixed-256k.*`, 262,144 B) and large (`lorem-large.*`, 1,048,928 B; `datasus-stac2401`, 685,627 B) outputs across both binary and ASCII literal modes and all three dictionary sizes (1024, 2048 and 4096 bytes).
 - **In-memory setup:** Compressed payloads are read from disk once in `[GlobalSetup]` (with the DATASUS `.dbc` header and CRC stripped before measurement). Each iteration wraps the compressed array in a read-only `MemoryStream` and writes into a pre-sized writable `MemoryStream` backed by a reusable `byte[]`, so file I/O and output-stream resizing are excluded from timing and allocation measurements.
 - **Metrics:** Mean elapsed time, 99.9% confidence-interval half-width (`Error`), `StdDev`, decompressed output throughput in decimal MB/s (`10^6` bytes/s, computed as `output bytes / mean seconds`), and managed allocations via `[MemoryDiagnoser]`.
-- **Job configuration:** The default `Baseline` job uses `WarmupCount=3`, `MinIterationCount=8` and `MaxIterationCount=15`. On this 4-core arm64 host, a full 16-case run completes in roughly 3 minutes 15 seconds while keeping the 99.9% error margin below 1.7% (typically 0.1–0.6%) across all cases. `just bench-quick` uses BenchmarkDotNet's `ShortRun` job (`WarmupCount=3`, `IterationCount=3`, `LaunchCount=1`) for rapid iteration during development.
+- **Job configuration:** The default `Baseline` job uses `WarmupCount=3`, `MinIterationCount=8` and `MaxIterationCount=15`. On this 4-core arm64 host, a full 16-case run completes in roughly 3 minutes while keeping the 99.9% error margin below 1.4% (typically 0.2–0.8%) across all cases. `just bench-quick` uses BenchmarkDotNet's `ShortRun` job (`WarmupCount=3`, `IterationCount=3`, `LaunchCount=1`) for rapid iteration during development.
 
-## Baseline results (`bc1b7d6`, current decoder)
+## Primary baseline results (`c34e337`, current decoder — compare later PRs against this table)
+
+This table measures the current decoder at `c34e337` (`issue-20-no-end-marker`), which moves clean end-of-input detection onto the refill slow path and replaces the per-symbol `Func<byte>` literal delegate with a direct branch. Later PRs must compare against these numbers.
 
 Raw BenchmarkDotNet exports are committed alongside this document:
 
@@ -31,53 +33,53 @@ Raw BenchmarkDotNet exports are committed alongside this document:
 
 | Case | Output | Mean | Error | StdDev | Throughput | Gen0 | Allocated |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `datasus-stac2401` | 685,627 B | 2,037.97 us | 6.918 us | 3.618 us | 336.43 MB/s | 23.4375 | 24.3 KB |
-| `lorem-large.ascii-4096` | 1,048,928 B | 12,447.50 us | 83.388 us | 37.025 us | 84.27 MB/s | 15.6250 | 24.3 KB |
-| `lorem-large.binary-1024` | 1,048,928 B | 14,752.85 us | 49.029 us | 25.643 us | 71.10 MB/s | 15.6250 | 24.3 KB |
-| `lorem-large.binary-4096` | 1,048,928 B | 11,657.78 us | 27.751 us | 14.514 us | 89.98 MB/s | 15.6250 | 24.3 KB |
-| `lorem-medium.ascii-1024` | 65,651 B | 1,001.66 us | 5.315 us | 2.780 us | 65.54 MB/s | 23.4375 | 24.3 KB |
-| `lorem-medium.ascii-2048` | 65,651 B | 859.92 us | 4.347 us | 2.274 us | 76.35 MB/s | 23.4375 | 24.3 KB |
-| `lorem-medium.ascii-4096` | 65,651 B | 788.02 us | 4.523 us | 2.366 us | 83.31 MB/s | 23.4375 | 24.3 KB |
-| `lorem-medium.binary-1024` | 65,651 B | 922.29 us | 2.375 us | 1.055 us | 71.18 MB/s | 23.4375 | 24.3 KB |
-| `lorem-medium.binary-2048` | 65,651 B | 808.17 us | 2.690 us | 1.407 us | 81.23 MB/s | 23.4375 | 24.3 KB |
-| `lorem-medium.binary-4096` | 65,651 B | 737.78 us | 1.484 us | 0.776 us | 88.98 MB/s | 23.4375 | 24.3 KB |
-| `mixed-256k.ascii-4096` | 262,144 B | 4,995.30 us | 12.171 us | 5.404 us | 52.48 MB/s | 23.4375 | 24.3 KB |
-| `mixed-256k.binary-4096` | 262,144 B | 1,384.26 us | 11.326 us | 5.924 us | 189.37 MB/s | 23.4375 | 24.3 KB |
-| `random-64k.ascii-4096` | 65,536 B | 3,496.89 us | 2.800 us | 1.243 us | 18.74 MB/s | 23.4375 | 24.3 KB |
-| `random-64k.binary-4096` | 65,536 B | 857.02 us | 3.421 us | 1.789 us | 76.47 MB/s | 23.4375 | 24.3 KB |
-| `real-world-test-log` | 6,932 B | 40.46 us | 0.376 us | 0.197 us | 171.33 MB/s | 23.8037 | 24.3 KB |
-| `run-100k.binary-4096` | 100,000 B | 34.47 us | 0.583 us | 0.386 us | 2,901.26 MB/s | 23.8037 | 24.3 KB |
+| `datasus-stac2401` | 685,627 B | 1,986.36 us | 26.296 us | 13.753 us | 345.17 MB/s | 23.4375 | 24.3 KB |
+| `lorem-large.ascii-4096` | 1,048,928 B | 12,395.59 us | 38.725 us | 17.194 us | 84.62 MB/s | 15.6250 | 24.3 KB |
+| `lorem-large.binary-1024` | 1,048,928 B | 14,352.18 us | 50.240 us | 26.276 us | 73.08 MB/s | 15.6250 | 24.3 KB |
+| `lorem-large.binary-4096` | 1,048,928 B | 11,683.62 us | 48.547 us | 25.391 us | 89.78 MB/s | 15.6250 | 24.3 KB |
+| `lorem-medium.ascii-1024` | 65,651 B | 990.62 us | 3.137 us | 1.641 us | 66.27 MB/s | 23.4375 | 24.3 KB |
+| `lorem-medium.ascii-2048` | 65,651 B | 851.77 us | 6.938 us | 3.629 us | 77.08 MB/s | 23.4375 | 24.3 KB |
+| `lorem-medium.ascii-4096` | 65,651 B | 789.01 us | 1.345 us | 0.703 us | 83.21 MB/s | 23.4375 | 24.3 KB |
+| `lorem-medium.binary-1024` | 65,651 B | 902.82 us | 2.308 us | 1.025 us | 72.72 MB/s | 23.4375 | 24.3 KB |
+| `lorem-medium.binary-2048` | 65,651 B | 787.74 us | 4.639 us | 2.426 us | 83.34 MB/s | 23.4375 | 24.3 KB |
+| `lorem-medium.binary-4096` | 65,651 B | 735.84 us | 2.990 us | 1.564 us | 89.22 MB/s | 23.4375 | 24.3 KB |
+| `mixed-256k.ascii-4096` | 262,144 B | 4,755.99 us | 8.734 us | 3.878 us | 55.12 MB/s | 23.4375 | 24.3 KB |
+| `mixed-256k.binary-4096` | 262,144 B | 984.50 us | 5.160 us | 2.291 us | 266.27 MB/s | 23.4375 | 24.3 KB |
+| `random-64k.ascii-4096` | 65,536 B | 3,331.48 us | 5.917 us | 3.095 us | 19.67 MB/s | 23.4375 | 24.3 KB |
+| `random-64k.binary-4096` | 65,536 B | 571.95 us | 1.739 us | 0.772 us | 114.58 MB/s | 23.4375 | 24.3 KB |
+| `real-world-test-log` | 6,932 B | 35.94 us | 0.375 us | 0.167 us | 192.89 MB/s | 23.8037 | 24.3 KB |
+| `run-100k.binary-4096` | 100,000 B | 34.19 us | 0.117 us | 0.052 us | 2,925.23 MB/s | 23.8037 | 24.3 KB |
 
 ### Observations
 
-- **Allocations:** Every call allocates a constant `24.3 KB` (24,880 B) regardless of payload size: the `InputBuffer` 16 KB buffer, the `BlastDecoder` 8 KB sliding window (`MAX_WIN * 2`), the `BlastDecoder`, `InputBuffer`, `BitStream` and `Func<byte>` delegate objects, plus the two `MemoryStream` wrappers constructed in the benchmark method.
-- **Dictionary size:** Larger dictionaries produce fewer symbols (longer matches) and correspondingly higher decompression throughput (for `lorem-medium`, binary mode rises from 71.18 MB/s at 1024 B to 88.98 MB/s at 4096 B).
-- **ASCII vs binary literals:** Incompressible data in ASCII mode (`random-64k.ascii-4096`, 18.74 MB/s) is over four times slower than binary mode (`random-64k.binary-4096`, 76.47 MB/s) because every byte passes through the bit-by-bit Huffman decoder (`Decode`).
+- **Allocations:** Every call allocates a constant `24.3 KB` (24,880 B) regardless of payload size: the `InputBuffer` 16 KB buffer, the `BlastDecoder` 8 KB sliding window (`MAX_WIN * 2`), the `BlastDecoder`, `InputBuffer` and `BitStream` objects, plus the two `MemoryStream` wrappers constructed in the benchmark method.
+- **Dictionary size:** Larger dictionaries produce fewer symbols (longer matches) and correspondingly higher decompression throughput (for `lorem-medium`, binary mode rises from 72.72 MB/s at 1024 B to 89.22 MB/s at 4096 B).
+- **ASCII vs binary literals:** Incompressible data in ASCII mode (`random-64k.ascii-4096`, 19.67 MB/s) is almost six times slower than binary mode (`random-64k.binary-4096`, 114.58 MB/s) because every byte passes through the bit-by-bit Huffman decoder (`TryDecodeLiteral`).
 
-## Comparison with `master` (`983d061`, prior to #20)
+## Comparison with `master` (`983d061`, pre-#20 decoder)
 
-Issue #20 added a per-symbol clean end-of-input check (`_bitStream.IsAtCleanEndOfInput()`) to `BlastDecoder.DecompressStream()` so streams without an end-of-stream marker are accepted. The same benchmark suite was run against `master` (`983d061`) in an isolated temporary directory to quantify the cost of that check. Raw exports are recorded in [`master-reference-report.md`](master-reference-report.md) and [`master-reference-report.csv`](master-reference-report.csv).
+This table compares the refreshed primary baseline (`c34e337`, post-#20) against the original `master` decoder (`983d061`, prior to #20), measured with the same `Baseline` job settings on the same host. Raw `master` exports are retained in [`master-reference-report.md`](master-reference-report.md) and [`master-reference-report.csv`](master-reference-report.csv).
 
-| Case | `bc1b7d6` Mean | `master` Mean | Time delta | `bc1b7d6` Throughput | `master` Throughput |
+| Case | `c34e337` Mean | `master` (`983d061`) Mean | Time delta | `c34e337` Throughput | `master` (`983d061`) Throughput |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| `datasus-stac2401` | 2,037.97 us | 2,035.15 us | +0.14% | 336.43 MB/s | 336.89 MB/s |
-| `lorem-large.ascii-4096` | 12,447.50 us | 12,341.88 us | +0.86% | 84.27 MB/s | 84.99 MB/s |
-| `lorem-large.binary-1024` | 14,752.85 us | 14,639.70 us | +0.77% | 71.10 MB/s | 71.65 MB/s |
-| `lorem-large.binary-4096` | 11,657.78 us | 11,621.67 us | +0.31% | 89.98 MB/s | 90.26 MB/s |
-| `lorem-medium.ascii-1024` | 1,001.66 us | 1,009.68 us | -0.79% | 65.54 MB/s | 65.02 MB/s |
-| `lorem-medium.ascii-2048` | 859.92 us | 859.67 us | +0.03% | 76.35 MB/s | 76.37 MB/s |
-| `lorem-medium.ascii-4096` | 788.02 us | 781.13 us | +0.88% | 83.31 MB/s | 84.05 MB/s |
-| `lorem-medium.binary-1024` | 922.29 us | 906.78 us | +1.71% | 71.18 MB/s | 72.40 MB/s |
-| `lorem-medium.binary-2048` | 808.17 us | 804.68 us | +0.43% | 81.23 MB/s | 81.59 MB/s |
-| `lorem-medium.binary-4096` | 737.78 us | 737.49 us | +0.04% | 88.98 MB/s | 89.02 MB/s |
-| `mixed-256k.ascii-4096` | 4,995.30 us | 4,737.30 us | +5.45% | 52.48 MB/s | 55.34 MB/s |
-| `mixed-256k.binary-4096` | 1,384.26 us | 1,222.66 us | +13.22% | 189.37 MB/s | 214.40 MB/s |
-| `random-64k.ascii-4096` | 3,496.89 us | 3,328.43 us | +5.06% | 18.74 MB/s | 19.69 MB/s |
-| `random-64k.binary-4096` | 857.02 us | 731.40 us | +17.18% | 76.47 MB/s | 89.60 MB/s |
-| `real-world-test-log` | 40.46 us | 39.68 us | +1.97% | 171.33 MB/s | 174.72 MB/s |
-| `run-100k.binary-4096` | 34.47 us | 34.42 us | +0.15% | 2,901.26 MB/s | 2,905.32 MB/s |
+| `datasus-stac2401` | 1,986.36 us | 2,035.15 us | -2.40% | 345.17 MB/s | 336.89 MB/s |
+| `lorem-large.ascii-4096` | 12,395.59 us | 12,341.88 us | +0.44% | 84.62 MB/s | 84.99 MB/s |
+| `lorem-large.binary-1024` | 14,352.18 us | 14,639.70 us | -1.96% | 73.08 MB/s | 71.65 MB/s |
+| `lorem-large.binary-4096` | 11,683.62 us | 11,621.67 us | +0.53% | 89.78 MB/s | 90.26 MB/s |
+| `lorem-medium.ascii-1024` | 990.62 us | 1,009.68 us | -1.89% | 66.27 MB/s | 65.02 MB/s |
+| `lorem-medium.ascii-2048` | 851.77 us | 859.67 us | -0.92% | 77.08 MB/s | 76.37 MB/s |
+| `lorem-medium.ascii-4096` | 789.01 us | 781.13 us | +1.01% | 83.21 MB/s | 84.05 MB/s |
+| `lorem-medium.binary-1024` | 902.82 us | 906.78 us | -0.44% | 72.72 MB/s | 72.40 MB/s |
+| `lorem-medium.binary-2048` | 787.74 us | 804.68 us | -2.11% | 83.34 MB/s | 81.59 MB/s |
+| `lorem-medium.binary-4096` | 735.84 us | 737.49 us | -0.22% | 89.22 MB/s | 89.02 MB/s |
+| `mixed-256k.ascii-4096` | 4,755.99 us | 4,737.30 us | +0.39% | 55.12 MB/s | 55.34 MB/s |
+| `mixed-256k.binary-4096` | 984.50 us | 1,222.66 us | -19.48% | 266.27 MB/s | 214.40 MB/s |
+| `random-64k.ascii-4096` | 3,331.48 us | 3,328.43 us | +0.09% | 19.67 MB/s | 19.69 MB/s |
+| `random-64k.binary-4096` | 571.95 us | 731.40 us | -21.80% | 114.58 MB/s | 89.60 MB/s |
+| `real-world-test-log` | 35.94 us | 39.68 us | -9.43% | 192.89 MB/s | 174.72 MB/s |
+| `run-100k.binary-4096` | 34.19 us | 34.42 us | -0.67% | 2,925.23 MB/s | 2,905.32 MB/s |
 
-Allocations are identical (`24.3 KB`) on both commits. On copy-dominated and text workloads (`datasus-stac2401`, `lorem-*`, `run-100k`), the difference is within ~0–1.7%. On literal-heavy streams (`random-64k.binary-4096` at +17.2%, `mixed-256k.binary-4096` at +13.2%, and their ASCII counterparts at +5.1% to +5.5%), the per-symbol `IsAtCleanEndOfInput()` check adds noticeable overhead because each literal is an independent loop iteration and random bytes frequently leave `_bitBuffer == 0`, triggering the `_inputBuffer.IsInputRemaining()` call. Future decoder optimisation work must surpass both baselines.
+Allocations are `24.3 KB` on both commits (`c34e337` removes the 64-byte `Func<byte>` delegate allocation per stream, leaving the rounded `24.3 KB` total unchanged). Moving clean end-of-input detection off the per-symbol hot path and replacing the per-symbol `Func<byte>` literal delegate with a direct branch in `c34e337` eliminates the earlier #20 overhead and makes binary literal-heavy streams substantially faster than `master` (`random-64k.binary-4096` is 21.8% faster at 114.58 vs 89.60 MB/s; `mixed-256k.binary-4096` is 19.5% faster at 266.27 vs 214.40 MB/s; `real-world-test-log` is 9.4% faster at 192.89 vs 174.72 MB/s), while ASCII and copy-dominated workloads match or slightly exceed `master`. Later PRs must compare against the `c34e337` primary baseline above.
 
 ## Rerunning and comparing
 
@@ -101,4 +103,4 @@ just bench-quick --filter '*lorem-medium*'
 just bench --artifacts ./my-results
 ```
 
-BenchmarkDotNet writes Markdown and CSV reports to `BenchmarkDotNet.Artifacts/results/`. Compare the `Mean`, `Throughput` and `Allocated` columns against `docs/benchmarks/baseline-report.csv` (and `docs/benchmarks/master-reference-report.csv` for pre-#20 reference numbers). When comparing across commits, run both on the same machine and runtime with minimal background load, as absolute timings depend on hardware.
+BenchmarkDotNet writes Markdown and CSV reports to `BenchmarkDotNet.Artifacts/results/`. Compare the `Mean`, `Throughput` and `Allocated` columns against `docs/benchmarks/baseline-report.csv` (the current `c34e337` baseline; `docs/benchmarks/master-reference-report.csv` preserves the pre-#20 `master` reference). When comparing across commits, run both on the same machine and runtime with minimal background load, as absolute timings depend on hardware.

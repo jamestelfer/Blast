@@ -13,9 +13,8 @@ namespace BlastBenchmarks;
 [MemoryDiagnoser]
 public class DecompressBenchmarks
 {
-    private byte[] _compressed = Array.Empty<byte>();
-    private byte[] _outputBuffer = Array.Empty<byte>();
-    private int _expectedLength;
+    private byte[] _compressed = [];
+    private byte[] _outputBuffer = [];
 
     /// <summary>
     /// Corpus case identifiers selected from BlastTest/test-data/manifest.json.
@@ -51,8 +50,7 @@ public class DecompressBenchmarks
     {
         var corpusCase = CorpusLoader.LoadCase(CaseId);
         _compressed = corpusCase.CompressedBytes;
-        _expectedLength = corpusCase.DecompressedBytes;
-        _outputBuffer = new byte[_expectedLength];
+        _outputBuffer = new byte[corpusCase.DecompressedBytes];
     }
 
     /// <summary>

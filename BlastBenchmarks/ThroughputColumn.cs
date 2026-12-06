@@ -41,7 +41,7 @@ internal sealed class ThroughputColumn : IColumn
             return "NA";
         }
 
-        int decompressedBytes = CorpusLoader.LoadCase(caseId).DecompressedBytes;
+        int decompressedBytes = CorpusLoader.GetDecompressedLength(caseId);
         double seconds = statistics.Mean / 1_000_000_000.0;
         double megabytesPerSecond = (decompressedBytes / 1_000_000.0) / seconds;
 
@@ -78,7 +78,7 @@ internal sealed class OutputSizeColumn : IColumn
             return "NA";
         }
 
-        int decompressedBytes = CorpusLoader.LoadCase(caseId).DecompressedBytes;
+        int decompressedBytes = CorpusLoader.GetDecompressedLength(caseId);
         return decompressedBytes.ToString("N0", CultureInfo.InvariantCulture) + " B";
     }
 
