@@ -271,14 +271,28 @@ namespace Blast
             }
         }
 
-        /// <inheritdoc />
+        /// <summary>
+        /// Flushes the underlying destination stream.
+        /// </summary>
+        /// <remarks>
+        /// The PKWare DCL implode format defines no sync-flush or block-boundary marker;
+        /// buffered lookahead bytes and partial bits remain inside the encoder until
+        /// subsequent writes advance past the lookahead window or the stream is disposed.
+        /// </remarks>
         public override void Flush()
         {
             EnsureNotDisposed();
             _stream!.Flush();
         }
 
-        /// <inheritdoc />
+        /// <summary>
+        /// Asynchronously flushes the underlying destination stream.
+        /// </summary>
+        /// <remarks>
+        /// The PKWare DCL implode format defines no sync-flush or block-boundary marker;
+        /// buffered lookahead bytes and partial bits remain inside the encoder until
+        /// subsequent writes advance past the lookahead window or the stream is disposed.
+        /// </remarks>
         public override Task FlushAsync(CancellationToken cancellationToken)
         {
             EnsureNotDisposed();

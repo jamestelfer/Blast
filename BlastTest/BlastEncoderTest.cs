@@ -384,51 +384,7 @@ namespace BlastTests
 
             // Feed 1-byte input slices and 1-byte output slices to exercise every phase transition,
             // bit-buffer pause, lazy-match preservation and buffer slide.
-            var core = BlastEncoderCore.Create(mode, dictSize);
-            using var output = new MemoryStream();
-            byte[] outChunk = new byte[1];
-            int inPos = 0;
-
-            try
-            {
-                while (true)
-                {
-                    bool isFinal = inPos >= original.Length;
-                    int sliceLen = isFinal ? 0 : 1;
-                    OperationStatus status = core.Encode(
-                        original.AsSpan(inPos, sliceLen),
-                        outChunk,
-                        out int consumed,
-                        out int written,
-                        isFinal);
-
-                    inPos += consumed;
-                    if (written > 0)
-                    {
-                        output.Write(outChunk, 0, written);
-                    }
-
-                    if (status == OperationStatus.Done)
-                    {
-                        break;
-                    }
-
-                    if (status == OperationStatus.NeedMoreData)
-                    {
-                        isFinal.ShouldBeFalse();
-                    }
-                    else
-                    {
-                        status.ShouldBe(OperationStatus.DestinationTooSmall);
-                    }
-                }
-            }
-            finally
-            {
-                core.Dispose();
-            }
-
-            byte[] compressed = output.ToArray();
+            byte[] compressed = EncodeChunkedThroughCore(original, mode, dictSize, inputChunkSize: 1, outputChunkSize: 1);
             AssertValidStreamConformant(compressed, mode, dictSize, original.Length);
             BlastCodec.Decompress(compressed, StrictSingleStreamOptions).ShouldBe(original);
         }
@@ -526,6 +482,38 @@ namespace BlastTests
             owned.CanWrite.ShouldBeFalse();
             Should.Throw<ObjectDisposedException>(() => closingStream.WriteByte(0));
             Should.Throw<ObjectDisposedException>(() => _ = closingStream.BaseStream);
+            Should.Throw<ObjectDisposedException>(() => closingStream.Flush());
+            Should.Throw<ObjectDisposedException>(() => closingStream.FlushAsync(CancellationToken.None));
+        }
+
+        [Fact]
+        public async Task compression_stream_dispose_async_writes_end_marker_once_and_respects_leave_open()
+        {
+            using var leaveOpenDest = new YieldingWriteMemoryStream();
+            var leaveOpenStream = new BlastCompressionStream(leaveOpenDest, leaveOpen: true);
+            await leaveOpenStream.WriteAsync(new byte[] { (byte)'A', (byte)'B', (byte)'C' }.AsMemory());
+            await leaveOpenStream.FlushAsync();
+
+            // Double DisposeAsync followed by sync Dispose must emit the end marker exactly once.
+            await leaveOpenStream.DisposeAsync();
+            await leaveOpenStream.DisposeAsync();
+            leaveOpenStream.Dispose();
+
+            leaveOpenDest.CanWrite.ShouldBeTrue();
+            byte[] compressed = leaveOpenDest.ToArray();
+            AssertValidStreamConformant(compressed, BlastLiteralMode.Binary, BlastDictionarySize.Size4096, 3);
+            BlastCodec.Decompress(compressed, StrictSingleStreamOptions)
+                .ShouldBe(new byte[] { (byte)'A', (byte)'B', (byte)'C' });
+
+            await Should.ThrowAsync<ObjectDisposedException>(
+                () => leaveOpenStream.WriteAsync(new byte[] { 1 }.AsMemory()).AsTask());
+
+            // leaveOpen: false closes the base stream asynchronously on DisposeAsync.
+            var ownedDest = new MemoryStream();
+            var ownedStream = new BlastCompressionStream(ownedDest, leaveOpen: false);
+            await ownedStream.DisposeAsync();
+            await ownedStream.DisposeAsync();
+            ownedDest.CanWrite.ShouldBeFalse();
         }
 
         [Fact]
@@ -539,6 +527,78 @@ namespace BlastTests
 
             await Should.ThrowAsync<OperationCanceledException>(
                 () => stream.WriteAsync(new byte[] { 1, 2, 3 }.AsMemory(), cts.Token).AsTask());
+        }
+
+        [Theory]
+        [MemberData(nameof(AllModeDictionaryCombinations))]
+        public void encoder_core_resumable_1_byte_io_on_multi_slide_input(
+            BlastLiteralMode mode,
+            BlastDictionarySize dictSize)
+        {
+            // > 2 * BufferCapacity so 1-byte input and 1-byte output streaming crosses multiple
+            // buffer slides, lazy-match cache rebasing and bit-buffer pauses.
+            byte[] original = BuildRepeatingPattern(
+                BuildRandomBytes(seed: 918273, length: 500),
+                totalLength: 19_000);
+
+            byte[] compressed = EncodeChunkedThroughCore(original, mode, dictSize, inputChunkSize: 1, outputChunkSize: 1);
+            AssertValidStreamConformant(compressed, mode, dictSize, original.Length);
+            BlastCodec.Decompress(compressed, StrictSingleStreamOptions).ShouldBe(original);
+        }
+
+        [Fact]
+        public void deterministic_fuzz_round_trip_across_all_modes_chunking_and_streams()
+        {
+            // Fixed-seed deterministic fuzz test covering varied lengths (0 to > 3x max window),
+            // varied entropy profiles (constant, low-alphabet, semi-structured, high-entropy),
+            // every (mode, dictionarySize) combination, chunked BlastEncoderCore and BlastCompressionStream.
+            var rng = new Random(0x5B1A57);
+            int[] sizes = { 0, 1, 2, 3, 7, 15, 255, 256, 257, 518, 519, 1024, 1025, 2048, 4096, 4097, 8712, 13000 };
+
+            for (int i = 0; i < sizes.Length; i++)
+            {
+                int size = sizes[i];
+                int profile = i % 4;
+                byte[] payload = GenerateFuzzPayload(rng, size, profile);
+
+                foreach (var (mode, dictSize) in AllCombinations)
+                {
+                    var options = new BlastCompressOptions
+                    {
+                        LiteralMode = mode,
+                        DictionarySize = dictSize
+                    };
+
+                    // 1. One-shot BlastCodec.Compress + bitstream conformance + BlastCodec.Decompress.
+                    byte[] compressed = BlastCodec.Compress(payload, options);
+                    AssertValidStreamConformant(compressed, mode, dictSize, payload.Length);
+                    BlastCodec.Decompress(compressed, StrictSingleStreamOptions).ShouldBe(payload);
+
+                    // 2. Chunked BlastEncoderCore with pseudo-random input/output chunk sizes.
+                    int inChunk = rng.Next(1, 31);
+                    int outChunk = rng.Next(1, 19);
+                    byte[] coreChunked = EncodeChunkedThroughCore(payload, mode, dictSize, inChunk, outChunk);
+                    AssertValidStreamConformant(coreChunked, mode, dictSize, payload.Length);
+                    BlastCodec.Decompress(coreChunked, StrictSingleStreamOptions).ShouldBe(payload);
+
+                    // 3. Chunked BlastCompressionStream with varied write sizes.
+                    using var dest = new MemoryStream();
+                    using (var compressor = new BlastCompressionStream(dest, options, leaveOpen: true))
+                    {
+                        int offset = 0;
+                        while (offset < payload.Length)
+                        {
+                            int count = Math.Min(rng.Next(1, 257), payload.Length - offset);
+                            compressor.Write(payload, offset, count);
+                            offset += count;
+                        }
+                    }
+
+                    byte[] streamCompressed = dest.ToArray();
+                    AssertValidStreamConformant(streamCompressed, mode, dictSize, payload.Length);
+                    BlastCodec.Decompress(streamCompressed, StrictSingleStreamOptions).ShouldBe(payload);
+                }
+            }
         }
 
         // ---------------------------------------------------------------------
@@ -715,6 +775,133 @@ namespace BlastTests
         // ---------------------------------------------------------------------
         // Helpers
         // ---------------------------------------------------------------------
+
+        private static byte[] EncodeChunkedThroughCore(
+            byte[] original,
+            BlastLiteralMode mode,
+            BlastDictionarySize dictSize,
+            int inputChunkSize,
+            int outputChunkSize)
+        {
+            var core = BlastEncoderCore.Create(mode, dictSize);
+            using var output = new MemoryStream();
+            byte[] outChunk = new byte[outputChunkSize];
+            int inPos = 0;
+
+            try
+            {
+                while (true)
+                {
+                    bool isFinal = inPos >= original.Length;
+                    int sliceLen = isFinal ? 0 : Math.Min(inputChunkSize, original.Length - inPos);
+                    OperationStatus status = core.Encode(
+                        original.AsSpan(inPos, sliceLen),
+                        outChunk,
+                        out int consumed,
+                        out int written,
+                        isFinal);
+
+                    inPos += consumed;
+                    if (written > 0)
+                    {
+                        output.Write(outChunk, 0, written);
+                    }
+
+                    if (status == OperationStatus.Done)
+                    {
+                        break;
+                    }
+
+                    if (status == OperationStatus.NeedMoreData)
+                    {
+                        isFinal.ShouldBeFalse();
+                    }
+                    else
+                    {
+                        status.ShouldBe(OperationStatus.DestinationTooSmall);
+                    }
+                }
+            }
+            finally
+            {
+                core.Dispose();
+            }
+
+            return output.ToArray();
+        }
+
+        private static byte[] GenerateFuzzPayload(Random rng, int size, int profile)
+        {
+            byte[] data = new byte[size];
+            if (size == 0)
+            {
+                return data;
+            }
+
+            switch (profile)
+            {
+                case 0: // Low-entropy runs and short repetitions
+                    {
+                        int pos = 0;
+                        while (pos < size)
+                        {
+                            byte b = (byte)rng.Next(0, 8);
+                            int runLen = Math.Min(rng.Next(1, 600), size - pos);
+                            data.AsSpan(pos, runLen).Fill(b);
+                            pos += runLen;
+                        }
+
+                        break;
+                    }
+
+                case 1: // ASCII-like text with repeated tokens
+                    {
+                        const string alphabet = "eeeee ttttaaaaoooinshrdlu0123456789., \n";
+                        int pos = 0;
+                        while (pos < size)
+                        {
+                            if (pos >= 16 && rng.Next(3) == 0)
+                            {
+                                int dist = rng.Next(1, Math.Min(pos, 4096) + 1);
+                                int len = Math.Min(rng.Next(2, 64), size - pos);
+                                for (int k = 0; k < len; k++)
+                                {
+                                    data[pos + k] = data[pos + k - dist];
+                                }
+
+                                pos += len;
+                            }
+                            else
+                            {
+                                data[pos++] = (byte)alphabet[rng.Next(alphabet.Length)];
+                            }
+                        }
+
+                        break;
+                    }
+
+                case 2: // Mixed random + copied blocks across dictionary boundaries
+                    {
+                        rng.NextBytes(data);
+                        int copies = Math.Max(1, size / 64);
+                        for (int c = 0; c < copies && size > 16; c++)
+                        {
+                            int src = rng.Next(0, size - 8);
+                            int dst = rng.Next(0, size - 8);
+                            int len = Math.Min(rng.Next(2, 40), size - Math.Max(src, dst));
+                            Buffer.BlockCopy(data, src, data, dst, len);
+                        }
+
+                        break;
+                    }
+
+                default: // High-entropy uniform random bytes
+                    rng.NextBytes(data);
+                    break;
+            }
+
+            return data;
+        }
 
         private static void CheckAsciiCode(byte symbol, string transmissionBits)
         {

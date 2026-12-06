@@ -143,21 +143,21 @@ Throughput is reported in uncompressed input MB/s (`10^6 bytes/s`).
   and returned on dispose).
 - **`BlastCodec.Compress(ReadOnlySpan<byte>)`:** allocates only the returned compressed
   `byte[]` (plus ~24–58 B array header overhead).
-- **`BlastCompressionStream.Write`:** constant **192 B** per full compression regardless of
+- **`BlastCompressionStream.Write`:** constant **184 B** per full compression regardless of
   input size (the benchmark harness `MemoryStream` + `BlastCompressionStream` instance).
 
 | Case | Input | `TryCompress` | `Compress(span)` | `Stream.Write` |
 | --- | ---: | ---: | ---: | ---: |
-| `datasus-stac2401` | 685,627 B | 19.95 MB/s (0 B) | 20.07 MB/s (55,368 B) | 20.31 MB/s (192 B) |
-| `lorem-large.binary-4096` | 1,048,928 B | 22.39 MB/s (0 B) | 22.41 MB/s (318,066 B) | 22.55 MB/s (192 B) |
-| `lorem-medium.ascii-4096` | 65,651 B | 22.73 MB/s (0 B) | 22.43 MB/s (19,680 B) | 22.50 MB/s (192 B) |
-| `lorem-medium.binary-1024` | 65,651 B | 36.00 MB/s (0 B) | 35.62 MB/s (22,888 B) | 35.97 MB/s (192 B) |
-| `lorem-medium.binary-4096` | 65,651 B | 22.94 MB/s (0 B) | 23.03 MB/s (20,112 B) | 22.97 MB/s (192 B) |
-| `mixed-256k.binary-4096` | 262,144 B | 44.30 MB/s (0 B) | 44.19 MB/s (101,447 B) | 44.60 MB/s (192 B) |
-| `random-64k.ascii-4096` | 65,536 B | 26.04 MB/s (0 B) | 25.74 MB/s (95,293 B) | 24.96 MB/s (192 B) |
-| `random-64k.binary-4096` | 65,536 B | 30.25 MB/s (0 B) | 29.25 MB/s (73,576 B) | 28.92 MB/s (192 B) |
-| `real-world-test-log` | 6,932 B | 84.60 MB/s (0 B) | 81.01 MB/s (1,688 B) | 83.61 MB/s (192 B) |
-| `run-100k.binary-4096` | 100,000 B | 110.96 MB/s (0 B) | 103.08 MB/s (616 B) | 111.79 MB/s (192 B) |
+| `datasus-stac2401` | 685,627 B | 20.21 MB/s (0 B) | 19.98 MB/s (55,368 B) | 19.74 MB/s (184 B) |
+| `lorem-large.binary-4096` | 1,048,928 B | 22.24 MB/s (0 B) | 21.85 MB/s (318,066 B) | 22.43 MB/s (184 B) |
+| `lorem-medium.ascii-4096` | 65,651 B | 22.55 MB/s (0 B) | 22.62 MB/s (19,680 B) | 22.69 MB/s (184 B) |
+| `lorem-medium.binary-1024` | 65,651 B | 36.24 MB/s (0 B) | 35.71 MB/s (22,888 B) | 35.79 MB/s (184 B) |
+| `lorem-medium.binary-4096` | 65,651 B | 23.01 MB/s (0 B) | 22.97 MB/s (20,112 B) | 23.12 MB/s (184 B) |
+| `mixed-256k.binary-4096` | 262,144 B | 45.17 MB/s (0 B) | 43.17 MB/s (101,447 B) | 44.15 MB/s (184 B) |
+| `random-64k.ascii-4096` | 65,536 B | 25.91 MB/s (0 B) | 25.49 MB/s (95,293 B) | 25.00 MB/s (184 B) |
+| `random-64k.binary-4096` | 65,536 B | 29.59 MB/s (0 B) | 29.54 MB/s (73,576 B) | 28.90 MB/s (184 B) |
+| `real-world-test-log` | 6,932 B | 80.97 MB/s (0 B) | 80.62 MB/s (1,688 B) | 82.73 MB/s (184 B) |
+| `run-100k.binary-4096` | 100,000 B | 109.21 MB/s (0 B) | 116.75 MB/s (616 B) | 108.28 MB/s (184 B) |
 
 ## Decoder regression check (`just bench-quick --filter '*DecompressBenchmarks*'`)
 

@@ -71,15 +71,13 @@ namespace Blast
 
         // Sliding input + history buffer and 2-byte hash chain tables (rented lazily).
         // _buf[0.._bufEnd) holds history [0.._pos) followed by unencoded lookahead [_pos.._bufEnd).
+        // _buf[0.._pos) contains only previously emitted bytes, so candidate >= 0 guarantees
+        // copy distances never refer before the start of output.
         private byte[]? _buf;
         private int[]? _head;
         private int[]? _prev;
         private int _pos;
         private int _bufEnd;
-
-        // Total bytes logically shifted out of _buf (used to enforce distance <= total emitted
-        // and to keep hash chain positions valid without clearing tables on slide).
-        private long _baseOffset;
 
         // Index in _buf up to which pairs have already been inserted into the hash chain.
         private int _hashedUpTo;
@@ -245,8 +243,8 @@ namespace Blast
                                 }
                             }
 
-                            // Encode while we have enough lookahead (or until _bufEnd on final block)
-                            // and room in the output span.
+                            // Encode while enough lookahead is buffered (or until _bufEnd on the
+                            // final block) and room remains in the output span.
                             int stopLimit = isFinalBlock && inPos == inLen
                                 ? _bufEnd
                                 : _bufEnd - LookaheadMargin;
@@ -348,7 +346,6 @@ namespace Blast
             _prev.AsSpan(0, ChainCapacity).Fill(InvalidPosition);
             _pos = 0;
             _bufEnd = 0;
-            _baseOffset = 0;
             _hashedUpTo = 0;
         }
 
@@ -378,7 +375,6 @@ namespace Blast
             _pos -= shift;
             _bufEnd -= shift;
             _hashedUpTo = Math.Max(0, _hashedUpTo - shift);
-            _baseOffset += shift;
             if (_havePendingMatch)
             {
                 _pendingMatchPos -= shift;
@@ -445,21 +441,14 @@ namespace Blast
             while (_pos < stopLimit)
             {
                 // _bitBuffer holds 64 bits and a single worst-case copy token is 30 bits.
-                // Drain whole bytes first; if output has no room and _bitCount > 34 we must pause
+                // Drain whole bytes first; if output has no room and _bitCount > 34, pause
                 // so WriteBits can never overflow _bitBuffer.
                 if (outLen - outPos < 5)
                 {
                     DrainBitBuffer(output, ref outPos);
                     if (_bitCount > 34 || (outLen - outPos == 0 && _bitCount >= 8))
                     {
-                        if (haveNextMatch)
-                        {
-                            _havePendingMatch = true;
-                            _pendingMatchPos = _pos;
-                            _pendingMatchLen = nextMatchLen;
-                            _pendingMatchDist = nextMatchDist;
-                        }
-
+                        SavePendingMatch(haveNextMatch, nextMatchLen, nextMatchDist);
                         return OperationStatus.DestinationTooSmall;
                     }
                 }
@@ -479,7 +468,7 @@ namespace Blast
                 else
                 {
                     InsertPairIfNeeded(buf, head, prev, pos);
-                    FindBestMatch(buf, head, prev, pos, avail, dictSize, out matchLen, out matchDist);
+                    FindBestMatch(buf, prev, pos, avail, dictSize, out matchLen, out matchDist);
                 }
 
                 // Match selection heuristics from docs/blast-protocol.md ("Match selection"):
@@ -496,7 +485,7 @@ namespace Blast
                     // Lazy one-byte lookahead: inspect the match at pos + 1.
                     int nextPos = pos + 1;
                     InsertPairIfNeeded(buf, head, prev, nextPos);
-                    FindBestMatch(buf, head, prev, nextPos, _bufEnd - nextPos, dictSize, out nextMatchLen, out nextMatchDist);
+                    FindBestMatch(buf, prev, nextPos, _bufEnd - nextPos, dictSize, out nextMatchLen, out nextMatchDist);
 
                     bool nextUsable = nextMatchLen >= 2 && IsMatchWorthEmitting(
                         buf, nextPos, nextMatchLen, nextMatchDist, asciiMode, dictBits, asciiTokens, copyLenTokens, distHighCodes);
@@ -557,18 +546,18 @@ namespace Blast
                     // Destination filled before draining all bytes of the emitted token;
                     // _pos has already advanced and the remaining bits stay safely in _bitBuffer
                     // to be drained on the next Encode call.
-                    if (haveNextMatch)
-                    {
-                        _havePendingMatch = true;
-                        _pendingMatchPos = _pos;
-                        _pendingMatchLen = nextMatchLen;
-                        _pendingMatchDist = nextMatchDist;
-                    }
-
+                    SavePendingMatch(haveNextMatch, nextMatchLen, nextMatchDist);
                     return OperationStatus.DestinationTooSmall;
                 }
             }
 
+            SavePendingMatch(haveNextMatch, nextMatchLen, nextMatchDist);
+            return OperationStatus.Done;
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private void SavePendingMatch(bool haveNextMatch, int nextMatchLen, int nextMatchDist)
+        {
             if (haveNextMatch)
             {
                 _havePendingMatch = true;
@@ -576,8 +565,6 @@ namespace Blast
                 _pendingMatchLen = nextMatchLen;
                 _pendingMatchDist = nextMatchDist;
             }
-
-            return OperationStatus.Done;
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -606,7 +593,6 @@ namespace Blast
         /// </summary>
         private static void FindBestMatch(
             byte[] buf,
-            int[] head,
             int[] prev,
             int pos,
             int avail,
@@ -775,7 +761,7 @@ namespace Blast
 
             // Any match of length >= 4 is always cheaper than 4 literals (worst-case copy <= 30 bits;
             // even 4 shortest ASCII spaces are 20 bits, and 4 binary literals are 36 bits).
-            // Check exact bit cost for lengths 2..4 so we never inflate short matches.
+            // Check exact bit cost for lengths 2..4 so short matches never inflate the stream.
             if (matchLen > 4)
             {
                 return true;
