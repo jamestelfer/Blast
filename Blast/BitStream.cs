@@ -48,5 +48,10 @@ namespace Blast
             _bitBuffer = 0;
             _bitBufferCount = 0;
         }
+
+        internal bool IsAtCleanEndOfInput()
+        {
+            return _bitBuffer == 0 && !_inputBuffer.IsInputRemaining();
+        }
     }
 }

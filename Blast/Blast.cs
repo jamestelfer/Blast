@@ -148,6 +148,13 @@ namespace Blast
                 // decode literals and length/distance pairs
                 do
                 {
+                    // Accept a stream that ends cleanly at a symbol boundary
+                    // with only zero padding bits left in the final byte.
+                    if (_bitStream.IsAtCleanEndOfInput())
+                    {
+                        break;
+                    }
+
                     // Bit indicates whether to read literal from stream or encoded length+distance pair
                     int nextCodeIndicator = _bitStream.GetBits(1);
 

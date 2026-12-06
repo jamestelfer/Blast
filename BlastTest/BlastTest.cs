@@ -90,6 +90,74 @@ namespace BlastTests
                 .ShouldBe(Encoding.ASCII.GetBytes("AIAIAIAIAIAIAAIAIAIAIAIAIA"));
         }
 
+        [Fact]
+        public void stream_without_end_marker_at_byte_boundary_succeeds()
+        {
+            // Specification vector V5: eight binary literals 'A'..'H' (72 bits), no end marker.
+            byte[] input = { 0x00, 0x04, 0x82, 0x08, 0x19, 0x42, 0xa4, 0x88, 0x91, 0x23, 0x48 };
+
+            Decompress(input).ShouldBe(Encoding.ASCII.GetBytes("ABCDEFGH"));
+        }
+
+        [Fact]
+        public void stream_without_end_marker_and_zero_padding_bits_succeeds()
+        {
+            // Binary literal 'A' (9 bits) + 7 zero padding bits in the final byte.
+            byte[] binarySingle = { 0x00, 0x04, 0x82, 0x00 };
+            Decompress(binarySingle).ShouldBe(Encoding.ASCII.GetBytes("A"));
+
+            // Example stream "AIAIAIAIAIAIA" with end marker removed: 1 trailing zero bit.
+            byte[] binaryCopy = { 0x00, 0x04, 0x82, 0x24, 0x25, 0x0f };
+            Decompress(binaryCopy).ShouldBe(Encoding.ASCII.GetBytes("AIAIAIAIAIAIA"));
+
+            // Specification vector V10 ("hello hello") in ASCII mode with end marker removed: 2 trailing zero bits.
+            byte[] asciiStream = { 0x01, 0x04, 0x14, 0xdb, 0x34, 0x75, 0xdf, 0x17 };
+            Decompress(asciiStream).ShouldBe(Encoding.ASCII.GetBytes("hello hello"));
+        }
+
+        [Fact]
+        public void stream_without_end_marker_with_header_only_produces_empty_output()
+        {
+            byte[] input = { 0x00, 0x04 };
+
+            Decompress(input).ShouldBeEmpty();
+        }
+
+        [Fact]
+        public void stream_without_end_marker_and_nonzero_trailing_bits_fails()
+        {
+            // Binary literal 'A' followed by a non-zero bit in the remaining 7 bits.
+            byte[] nonZeroBit = { 0x00, 0x04, 0x82, 0x80 };
+            var ex1 = Should.Throw<BlastException>(() => Decompress(nonZeroBit));
+            ex1.Message.ShouldBe(BlastException.OutOfInputMessage);
+
+            // Example stream "AIAIAIAIAIAIA" with a trailing '1' bit (start of copy/end token) and no more bytes.
+            byte[] copyFlagOnly = { 0x00, 0x04, 0x82, 0x24, 0x25, 0x8f };
+            var ex2 = Should.Throw<BlastException>(() => Decompress(copyFlagOnly));
+            ex2.Message.ShouldBe(BlastException.OutOfInputMessage);
+        }
+
+        [Fact]
+        public void stream_truncated_mid_symbol_fails()
+        {
+            // Specification vector V7: literals 'A' and 'B', then partial copy token.
+            byte[] input = { 0x00, 0x04, 0x82, 0x08, 0x1d };
+            var ex = Should.Throw<BlastException>(() => Decompress(input));
+            ex.Message.ShouldBe(BlastException.OutOfInputMessage);
+        }
+
+        [Fact]
+        public void stream_truncated_in_header_fails()
+        {
+            byte[] oneByte = { 0x00 };
+            var ex1 = Should.Throw<BlastException>(() => Decompress(oneByte));
+            ex1.Message.ShouldBe(BlastException.OutOfInputMessage);
+
+            byte[] empty = Array.Empty<byte>();
+            var ex2 = Should.Throw<BlastException>(() => Decompress(empty));
+            ex2.Message.ShouldBe(BlastException.OutOfInputMessage);
+        }
+
         [Theory]
         [MemberData(nameof(CorpusCases))]
         public void decompress_corpus_case(string caseId)
@@ -118,6 +186,14 @@ namespace BlastTests
                 File.Exists(expectedPath).ShouldBeTrue($"Expected output file '{expectedPath}' must exist");
 
                 byte[] expected = File.ReadAllBytes(expectedPath);
+                if (entry.ExpectedLength.HasValue)
+                {
+                    expected.Length.ShouldBeGreaterThanOrEqualTo(
+                        entry.ExpectedLength.Value,
+                        $"Expected output file '{expectedPath}' is shorter than expectedLength {entry.ExpectedLength.Value}");
+                    expected = expected.Take(entry.ExpectedLength.Value).ToArray();
+                }
+
                 byte[] actual = Decompress(compressed, offset);
 
                 actual.Length.ShouldBe(expected.Length, $"Decompressed length mismatch for '{entry.Id}'");
@@ -210,6 +286,9 @@ namespace BlastTests
 
             [JsonPropertyName("expected")]
             public string Expected { get; set; }
+
+            [JsonPropertyName("expectedLength")]
+            public int? ExpectedLength { get; set; }
 
             [JsonPropertyName("expectedError")]
             public string ExpectedError { get; set; }

@@ -530,13 +530,14 @@
   {
     "id": "no-end-marker",
     "compressed": "errors/no-end-marker.blast",
-    "expected": null,
-    "expectedError": "Ran out of input before completing decompression",
+    "expected": "generated/lorem-medium.txt",
+    "expectedLength": 2000,
+    "expectedError": null,
     "mode": "binary",
     "dictionarySize": 4096,
     "streams": 1,
     "source": "error",
-    "notes": "A valid binary-4096 stream whose end marker started on a byte boundary, with the final two bytes (01 FF) removed. Input ends cleanly between tokens."
+    "notes": "A valid binary-4096 stream built from the first 2,000 bytes of generated/lorem-medium.txt whose end marker started on a byte boundary, with the final two bytes (01 FF) removed. Input ends cleanly between tokens, so BlastDecoder accepts it and produces those 2,000 bytes (verified against the prefix emitted by blast.c)."
   },
   {
     "id": "datasus-stac2401",

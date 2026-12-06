@@ -50,6 +50,7 @@ Paths are relative to this directory.
 | `compressed` | Path to the compressed input. |
 | `container` | Optional. Absent means `compressed` is a bare stream. `"dbc"` means a DATASUS `.dbc` file: the consumer strips the DBF header and CRC first (see [DATASUS](#extraction)). |
 | `expected` | Path to the expected decompressed output, or `null` for an error case. |
+| `expectedLength` | Optional. When present, only the first `expectedLength` bytes of `expected` are compared. |
 | `expectedError` | The expected `BlastException` message, or `null`. Messages are the constants in `Blast/BlastException.cs`. |
 | `mode` | `"binary"` (header byte 0 = 0), `"ascii"` (header byte 0 = 1), or `"mixed"` for multi-stream files. |
 | `dictionarySize` | 1024, 2048 or 4096 (header byte 1 = 4, 5 or 6), or `"mixed"`. For error cases it describes the stream before corruption. |
@@ -203,14 +204,18 @@ The header and truncation cases derive from one base stream.
 The base stream is the first 2,000 bytes of `generated/lorem-medium.txt`, compressed as binary-4096 by the encoder.
 It is 830 bytes long, and its end marker starts exactly at byte 828.
 
-| Case | Construction | Expected error |
+| Case | Construction | Expected result |
 |---|---|---|
-| `bad-literal-flag` | Base stream with header byte 0 set to `0x02`. | Literal flag not zero or one |
-| `bad-dictionary-size-3` | Base stream with header byte 1 set to `0x03`. | Dictionary size not in 4..6 |
-| `bad-dictionary-size-7` | Base stream with header byte 1 set to `0x07`. | Dictionary size not in 4..6 |
-| `distance-too-far` | Hand-built: header `00 06`, then a length-3 copy at distance 1 as the first token, then the end marker. Bytes: `00 06 1F 08 F8 07`. | Distance is too far back |
-| `truncated-mid-token` | Base stream cut to its first 416 bytes. The cut falls 5 bits into a length-2 copy token that starts at bit 3323. | Ran out of input before completing decompression |
-| `no-end-marker` | Base stream with its last two bytes (`01 FF`, the end marker) removed. The input ends cleanly between tokens. | Ran out of input before completing decompression |
+| `bad-literal-flag` | Base stream with header byte 0 set to `0x02`. | Error: Literal flag not zero or one |
+| `bad-dictionary-size-3` | Base stream with header byte 1 set to `0x03`. | Error: Dictionary size not in 4..6 |
+| `bad-dictionary-size-7` | Base stream with header byte 1 set to `0x07`. | Error: Dictionary size not in 4..6 |
+| `distance-too-far` | Hand-built: header `00 06`, then a length-3 copy at distance 1 as the first token, then the end marker. Bytes: `00 06 1F 08 F8 07`. | Error: Distance is too far back |
+| `truncated-mid-token` | Base stream cut to its first 416 bytes. The cut falls 5 bits into a length-2 copy token that starts at bit 3323. | Error: Ran out of input before completing decompression |
+| `no-end-marker` | Base stream with its last two bytes (`01 FF`, the end marker) removed. The input ends cleanly between tokens. | Success: first 2,000 bytes of `generated/lorem-medium.txt` |
+
+Note on `no-end-marker`: the file lives in `errors/` because the format specifies an end-of-stream marker and strict reference decoders (Decoders 1 and 2) reject it with an input error.
+`BlastDecoder` accepts a stream that ends cleanly at a symbol boundary with only zero bits remaining, so the manifest expects success and compares the decoded bytes against the 2,000-byte prefix of `generated/lorem-medium.txt` from which the base stream was compressed.
+Decoder 2 (`blast.c`) emits those exact 2,000 bytes before reporting its input error.
 
 ## Real-world files
 
@@ -303,7 +308,7 @@ The 50 generated, edge, error and DATASUS cases were checked with three independ
 The checks were:
 
 1. Decoders 1 and 2 decode each `.blast` file to exactly the expected bytes.
-   For error cases, both must fail.
+   For malformed streams (including `no-end-marker`, which strict decoders reject), both fail; for `no-end-marker`, Decoder 2 emits the exact 2,000-byte prefix of `generated/lorem-medium.txt` before reporting error 2.
 2. The two header bytes of every stream match the intended variant.
    For multi-stream files, each header is read at the stream offsets reported by Decoder 2.
 3. Decoder 3 produces exactly the expected bytes, or raises a `BlastException` with exactly the expected message.

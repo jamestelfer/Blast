@@ -250,7 +250,8 @@ On reading the marker, the decoder (`Blast/Blast.cs:164`):
 2. clears the bit buffer and sets the bit count to zero, so the padding bits are discarded and the next read starts at a byte boundary;
 3. resets the output window, so a following stream cannot reference this stream's data.
 
-A truncated stream with no end-of-stream marker raises "Ran out of input before completing decompression".
+A stream that omits the end-of-stream marker is accepted if input ends at a symbol boundary with only zero bits left in the final byte; see [Implementation behaviour](#implementation-behaviour).
+A stream truncated mid-symbol, or with non-zero bits remaining in the final byte without completing a symbol, raises "Ran out of input before completing decompression".
 
 ## Copy semantics and the sliding window
 
@@ -415,6 +416,8 @@ procedure DecompressStream():
 
     try:
         loop:
+            if bitbuffer == 0 and input has no unread bytes:
+                break
             if bits(1) == 0:
                 if lit == 1: byte = decode(LITERAL)
                 else:        byte = bits(8)
@@ -467,9 +470,10 @@ These points describe behaviour specific to this implementation, or easily overl
   The padding bits are discarded and cannot affect the next header.
   Padding is not validated: zero and non-zero padding decode identically.
 - **Truncated streams.**
-  A stream that ends without an end-of-stream marker raises "Ran out of input before completing decompression".
-  This applies even when the input ends cleanly between tokens.
-  Some producers write such streams.
+  A stream that omits the end-of-stream marker is accepted as complete when input runs out at a symbol boundary and any remaining bits in the final byte are zero.
+  This handles streams from producers that omit the marker, and matches decoders such as BlastNative.
+  Input that runs out mid-symbol, in the header, or with non-zero bits left in the final byte still raises "Ran out of input before completing decompression".
+  Note that a stream without an end-of-stream marker cannot be concatenated with another stream: any following bytes are decoded as tokens of the current stream rather than a new header.
 - **Independent windows.**
   Each stream starts with an empty window.
   A distance can never refer to a previous stream's output.
