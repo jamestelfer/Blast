@@ -40,3 +40,14 @@ me, though, this works faster than shelling out to an executable as the previous
 ```
 new Blast.BlastDecoder(sourceStream, destinationStream).Decompress();
 ```
+
+## Benchmarks
+
+Decompression throughput and allocation benchmarks live in `BlastBenchmarks/` and run via `just`:
+
+```bash
+just bench        # full baseline configuration
+just bench-quick  # short job for rapid comparisons
+```
+
+Both recipes forward optional BenchmarkDotNet arguments (for example `just bench --filter '*datasus*'`). Baseline measurements and methodology are recorded in [docs/benchmarks/baseline.md](docs/benchmarks/baseline.md).
