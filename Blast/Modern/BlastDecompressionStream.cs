@@ -16,6 +16,10 @@ namespace Blast
     /// A read-only stream that decompresses PKWare DCL implode data on demand from an
     /// underlying stream.
     /// </summary>
+    /// <remarks>
+    /// This stream is not thread-safe. Concurrent read or disposal operations on the same
+    /// instance are not supported.
+    /// </remarks>
     public sealed class BlastDecompressionStream : Stream
     {
         private const int InputBufferSize = 16384;
@@ -53,10 +57,22 @@ namespace Blast
 
             BlastDecompressOptions effective = options ?? BlastDecompressOptions.Default;
 
+            byte[] inputBuffer = ArrayPool<byte>.Shared.Rent(InputBufferSize);
+            byte[] windowBuffer;
+            try
+            {
+                windowBuffer = ArrayPool<byte>.Shared.Rent(BlastDecoder.MAX_WIN);
+            }
+            catch
+            {
+                ArrayPool<byte>.Shared.Return(inputBuffer, clearArray: false);
+                throw;
+            }
+
             _stream = stream;
             _leaveOpen = leaveOpen;
-            _inputBuffer = ArrayPool<byte>.Shared.Rent(InputBufferSize);
-            _windowBuffer = ArrayPool<byte>.Shared.Rent(BlastDecoder.MAX_WIN);
+            _inputBuffer = inputBuffer;
+            _windowBuffer = windowBuffer;
             _core = BlastDecoderCore.Create(
                 window: _windowBuffer,
                 multiStream: effective.AllowConcatenatedStreams,
@@ -164,65 +180,32 @@ namespace Blast
 
             Stream stream = _stream!;
             byte[] inputBuffer = _inputBuffer!;
-            int totalWritten = 0;
 
-            while (totalWritten < buffer.Length)
+            while (true)
             {
                 if (_inputCount == 0 && !_inputEndReached)
                 {
                     _inputOffset = 0;
-                    _inputCount = stream.Read(inputBuffer, 0, InputBufferSize);
-                    if (_inputCount == 0)
-                    {
-                        _inputEndReached = true;
-                    }
+                    RecordRead(stream.Read(inputBuffer, 0, InputBufferSize));
                 }
 
-                DecodeStatus status = _core.Decode(
-                    inputBuffer.AsSpan(_inputOffset, _inputCount),
-                    buffer.Slice(totalWritten),
-                    out int consumed,
-                    out int written,
-                    _inputEndReached);
-
-                _inputOffset += consumed;
-                _inputCount -= consumed;
-                totalWritten += written;
-
-                switch (status)
+                DecodeStatus status = DecodeChunk(inputBuffer, buffer, out int written);
+                if (TryResolveStep(status, written, out BlastException? error))
                 {
-                    case DecodeStatus.Done:
-                        _finished = true;
-                        return totalWritten;
+                    if (error is not null)
+                    {
+                        throw error;
+                    }
 
-                    case DecodeStatus.OutputFull:
-                        return totalWritten;
+                    return written;
+                }
 
-                    case DecodeStatus.NeedMoreInput:
-                        if (totalWritten > 0)
-                        {
-                            return totalWritten;
-                        }
-
-                        CompactInputBuffer(inputBuffer);
-                        int bytesRead = stream.Read(inputBuffer, _inputCount, InputBufferSize - _inputCount);
-                        if (bytesRead == 0)
-                        {
-                            _inputEndReached = true;
-                        }
-                        else
-                        {
-                            _inputCount += bytesRead;
-                        }
-
-                        continue;
-
-                    case DecodeStatus.InvalidData:
-                        throw BlastDecoder.CreateException(_core.ErrorReason);
+                if (!_inputEndReached)
+                {
+                    BlastDecoder.CompactInputBuffer(inputBuffer, ref _inputOffset, _inputCount);
+                    RecordRead(stream.Read(inputBuffer, _inputCount, InputBufferSize - _inputCount));
                 }
             }
-
-            return totalWritten;
         }
 
         /// <inheritdoc />
@@ -247,124 +230,123 @@ namespace Blast
                 return new ValueTask<int>(0);
             }
 
-            // Fast path: when input bytes are already buffered (or EOF was already observed),
-            // decode synchronously without allocating or entering an async state machine.
+            Stream stream = _stream!;
+            byte[] inputBuffer = _inputBuffer!;
+
+            // Fast path: decode from already-buffered input or synchronously completing reads
+            // without allocating or entering an async state machine.
             if (_inputCount > 0 || _inputEndReached)
             {
-                byte[] inputBuffer = _inputBuffer!;
-                DecodeStatus status = _core.Decode(
-                    inputBuffer.AsSpan(_inputOffset, _inputCount),
-                    buffer.Span,
-                    out int consumed,
-                    out int written,
-                    _inputEndReached);
-
-                _inputOffset += consumed;
-                _inputCount -= consumed;
-
-                switch (status)
+                DecodeStatus status = DecodeChunk(inputBuffer, buffer.Span, out int written);
+                if (TryResolveStep(status, written, out BlastException? error))
                 {
-                    case DecodeStatus.Done:
-                        _finished = true;
-                        return new ValueTask<int>(written);
-
-                    case DecodeStatus.OutputFull:
-                        return new ValueTask<int>(written);
-
-                    case DecodeStatus.NeedMoreInput:
-                        if (written > 0)
-                        {
-                            return new ValueTask<int>(written);
-                        }
-
-                        // Buffered bytes were insufficient to produce even one byte; refill asynchronously.
-                        break;
-
-                    case DecodeStatus.InvalidData:
-                        return ValueTask.FromException<int>(BlastDecoder.CreateException(_core.ErrorReason));
+                    return error is not null
+                        ? ValueTask.FromException<int>(error)
+                        : new ValueTask<int>(written);
                 }
             }
 
-            return ReadAsyncWithRefill(buffer, cancellationToken);
-        }
-
-        private ValueTask<int> ReadAsyncWithRefill(Memory<byte> buffer, CancellationToken cancellationToken)
-        {
-            Stream stream = _stream!;
-            byte[] inputBuffer = _inputBuffer!;
-            int totalWritten = 0;
-
-            while (totalWritten < buffer.Length)
+            while (true)
             {
                 if (!_inputEndReached)
                 {
-                    CompactInputBuffer(inputBuffer);
+                    BlastDecoder.CompactInputBuffer(inputBuffer, ref _inputOffset, _inputCount);
                     ValueTask<int> readTask = stream.ReadAsync(
                         inputBuffer.AsMemory(_inputCount, InputBufferSize - _inputCount),
                         cancellationToken);
 
                     if (!readTask.IsCompletedSuccessfully)
                     {
-                        return ReadAsyncSlow(readTask, buffer, totalWritten, cancellationToken);
+                        return ReadAsyncSlow(readTask, buffer, cancellationToken);
                     }
 
-                    int bytesRead = readTask.GetAwaiter().GetResult();
-                    if (bytesRead == 0)
-                    {
-                        _inputEndReached = true;
-                    }
-                    else
-                    {
-                        _inputCount += bytesRead;
-                    }
+                    RecordRead(readTask.GetAwaiter().GetResult());
                 }
 
-                DecodeStatus status = _core.Decode(
-                    inputBuffer.AsSpan(_inputOffset, _inputCount),
-                    buffer.Span.Slice(totalWritten),
-                    out int consumed,
-                    out int written,
-                    _inputEndReached);
-
-                _inputOffset += consumed;
-                _inputCount -= consumed;
-                totalWritten += written;
-
-                switch (status)
+                DecodeStatus status = DecodeChunk(inputBuffer, buffer.Span, out int written);
+                if (TryResolveStep(status, written, out BlastException? error))
                 {
-                    case DecodeStatus.Done:
-                        _finished = true;
-                        return new ValueTask<int>(totalWritten);
-
-                    case DecodeStatus.OutputFull:
-                        return new ValueTask<int>(totalWritten);
-
-                    case DecodeStatus.NeedMoreInput:
-                        if (totalWritten > 0)
-                        {
-                            return new ValueTask<int>(totalWritten);
-                        }
-
-                        continue;
-
-                    case DecodeStatus.InvalidData:
-                        return ValueTask.FromException<int>(BlastDecoder.CreateException(_core.ErrorReason));
+                    return error is not null
+                        ? ValueTask.FromException<int>(error)
+                        : new ValueTask<int>(written);
                 }
             }
-
-            return new ValueTask<int>(totalWritten);
         }
 
         private async ValueTask<int> ReadAsyncSlow(
             ValueTask<int> pendingRead,
             Memory<byte> buffer,
-            int totalWritten,
             CancellationToken cancellationToken)
         {
             Stream stream = _stream!;
             byte[] inputBuffer = _inputBuffer!;
 
-            int bytesRead = await pendingRead.ConfigureAwait(false);
+            RecordRead(await pendingRead.ConfigureAwait(false));
+
+            while (true)
+            {
+                DecodeStatus status = DecodeChunk(inputBuffer, buffer.Span, out int written);
+                if (TryResolveStep(status, written, out BlastException? error))
+                {
+                    if (error is not null)
+                    {
+                        throw error;
+                    }
+
+                    return written;
+                }
+
+                if (!_inputEndReached)
+                {
+                    BlastDecoder.CompactInputBuffer(inputBuffer, ref _inputOffset, _inputCount);
+                    int bytesRead = await stream
+                        .ReadAsync(inputBuffer.AsMemory(_inputCount, InputBufferSize - _inputCount), cancellationToken)
+                        .ConfigureAwait(false);
+                    RecordRead(bytesRead);
+                }
+            }
+        }
+
+        private DecodeStatus DecodeChunk(byte[] inputBuffer, Span<byte> destination, out int written)
+        {
+            DecodeStatus status = _core.Decode(
+                inputBuffer.AsSpan(_inputOffset, _inputCount),
+                destination,
+                out int consumed,
+                out written,
+                _inputEndReached);
+
+            _inputOffset += consumed;
+            _inputCount -= consumed;
+            return status;
+        }
+
+        private bool TryResolveStep(DecodeStatus status, int written, out BlastException? error)
+        {
+            switch (status)
+            {
+                case DecodeStatus.Done:
+                    _finished = true;
+                    error = null;
+                    return true;
+
+                case DecodeStatus.OutputFull:
+                    error = null;
+                    return true;
+
+                case DecodeStatus.NeedMoreInput:
+                    error = null;
+                    return written > 0;
+
+                case DecodeStatus.InvalidData:
+                default:
+                    error = BlastDecoder.CreateException(_core.ErrorReason);
+                    return true;
+            }
+        }
+
+        private void RecordRead(int bytesRead)
+        {
             if (bytesRead == 0)
             {
                 _inputEndReached = true;
@@ -373,59 +355,6 @@ namespace Blast
             {
                 _inputCount += bytesRead;
             }
-
-            while (totalWritten < buffer.Length)
-            {
-                DecodeStatus status = _core.Decode(
-                    inputBuffer.AsSpan(_inputOffset, _inputCount),
-                    buffer.Span.Slice(totalWritten),
-                    out int consumed,
-                    out int written,
-                    _inputEndReached);
-
-                _inputOffset += consumed;
-                _inputCount -= consumed;
-                totalWritten += written;
-
-                switch (status)
-                {
-                    case DecodeStatus.Done:
-                        _finished = true;
-                        return totalWritten;
-
-                    case DecodeStatus.OutputFull:
-                        return totalWritten;
-
-                    case DecodeStatus.NeedMoreInput:
-                        if (totalWritten > 0)
-                        {
-                            return totalWritten;
-                        }
-
-                        if (!_inputEndReached)
-                        {
-                            CompactInputBuffer(inputBuffer);
-                            bytesRead = await stream
-                                .ReadAsync(inputBuffer.AsMemory(_inputCount, InputBufferSize - _inputCount), cancellationToken)
-                                .ConfigureAwait(false);
-                            if (bytesRead == 0)
-                            {
-                                _inputEndReached = true;
-                            }
-                            else
-                            {
-                                _inputCount += bytesRead;
-                            }
-                        }
-
-                        continue;
-
-                    case DecodeStatus.InvalidData:
-                        throw BlastDecoder.CreateException(_core.ErrorReason);
-                }
-            }
-
-            return totalWritten;
         }
 
         /// <inheritdoc />
@@ -433,9 +362,13 @@ namespace Blast
         {
             try
             {
-                if (disposing && _stream is not null && !_leaveOpen)
+                if (disposing)
                 {
-                    _stream.Dispose();
+                    Stream? stream = Interlocked.Exchange(ref _stream, null);
+                    if (stream is not null && !_leaveOpen)
+                    {
+                        stream.Dispose();
+                    }
                 }
             }
             finally
@@ -448,7 +381,7 @@ namespace Blast
         /// <inheritdoc />
         public override ValueTask DisposeAsync()
         {
-            Stream? stream = _stream;
+            Stream? stream = Interlocked.Exchange(ref _stream, null);
             if (stream is not null && !_leaveOpen)
             {
                 return DisposeAsyncCore(stream);
@@ -474,34 +407,19 @@ namespace Blast
 
         private void ReleaseResources()
         {
-            _stream = null;
+            Interlocked.Exchange(ref _stream, null);
             _core.Dispose();
 
-            byte[]? windowBuffer = _windowBuffer;
+            byte[]? windowBuffer = Interlocked.Exchange(ref _windowBuffer, null);
             if (windowBuffer is not null)
             {
-                _windowBuffer = null;
                 ArrayPool<byte>.Shared.Return(windowBuffer, clearArray: false);
             }
 
-            byte[]? inputBuffer = _inputBuffer;
+            byte[]? inputBuffer = Interlocked.Exchange(ref _inputBuffer, null);
             if (inputBuffer is not null)
             {
-                _inputBuffer = null;
                 ArrayPool<byte>.Shared.Return(inputBuffer, clearArray: false);
-            }
-        }
-
-        private void CompactInputBuffer(byte[] inputBuffer)
-        {
-            if (_inputCount > 0 && _inputOffset > 0)
-            {
-                Buffer.BlockCopy(inputBuffer, _inputOffset, inputBuffer, 0, _inputCount);
-                _inputOffset = 0;
-            }
-            else if (_inputCount == 0)
-            {
-                _inputOffset = 0;
             }
         }
 

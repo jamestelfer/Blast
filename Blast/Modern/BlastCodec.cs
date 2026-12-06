@@ -67,7 +67,7 @@ namespace Blast
                             int nextSize = buffer.Length <= Array.MaxLength / 2
                                 ? buffer.Length * 2
                                 : Array.MaxLength;
-                            if (nextSize == buffer.Length)
+                            if (nextSize <= buffer.Length)
                             {
                                 throw new InvalidOperationException("Decompressed output exceeds maximum array length.");
                             }

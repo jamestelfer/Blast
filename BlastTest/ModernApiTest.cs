@@ -29,28 +29,25 @@ namespace BlastTests
 
         private static readonly Lazy<CorpusManifest> Manifest = new(LoadManifest);
 
-        public static IEnumerable<object[]> CorpusCases()
-        {
-            return Manifest.Value.Entries.Select(entry => new object[] { entry.Id });
-        }
+        private static readonly string[] RepresentativeVariedBufferCases =
+        [
+            "real-world-test-log",
+            "lorem-medium.ascii-4096",
+            "mixed-256k.binary-4096",
+            "multi-stream",
+            "multi-stream-nonzero-padding",
+            "no-end-marker",
+            "empty.binary-1024",
+            "single-byte.ascii-4096"
+        ];
+
+        public static IEnumerable<object[]> CorpusCases() =>
+            Manifest.Value.Entries.Select(entry => new object[] { entry.Id });
 
         [Theory]
         [MemberData(nameof(CorpusCases))]
-        public void blast_codec_decompress_array_matches_corpus(string caseId)
-        {
-            var (compressed, expected, expectedError) = LoadCase(caseId);
-
-            if (expectedError is not null)
-            {
-                var ex = Should.Throw<BlastException>(() => BlastCodec.Decompress(compressed));
-                ex.Message.ShouldBe(expectedError);
-            }
-            else
-            {
-                byte[] actual = BlastCodec.Decompress(compressed);
-                AssertBytesEqual(expected!, actual, caseId);
-            }
-        }
+        public void blast_codec_decompress_array_matches_corpus(string caseId) =>
+            VerifySyncCorpus(caseId, compressed => BlastCodec.Decompress(compressed));
 
         [Theory]
         [MemberData(nameof(CorpusCases))]
@@ -61,24 +58,23 @@ namespace BlastTests
             if (expectedError is not null)
             {
                 byte[] dest = new byte[65536];
-                var ex = Should.Throw<BlastException>(() => BlastCodec.TryDecompress(compressed, dest, out _));
-                ex.Message.ShouldBe(expectedError);
+                Should.Throw<BlastException>(() => BlastCodec.TryDecompress(compressed, dest, out _))
+                    .Message.ShouldBe(expectedError);
+                return;
             }
-            else
-            {
-                byte[] dest = new byte[expected!.Length];
-                bool ok = BlastCodec.TryDecompress(compressed, dest, out int bytesWritten);
-                ok.ShouldBeTrue($"TryDecompress should succeed with exact-sized buffer for '{caseId}'");
-                bytesWritten.ShouldBe(expected.Length);
-                AssertBytesEqual(expected, dest, caseId);
 
-                if (expected.Length > 0)
-                {
-                    byte[] tooSmall = new byte[expected.Length - 1];
-                    bool smallOk = BlastCodec.TryDecompress(compressed, tooSmall, out int smallWritten);
-                    smallOk.ShouldBeFalse($"TryDecompress should return false when destination is 1 byte short for '{caseId}'");
-                    smallWritten.ShouldBe(0);
-                }
+            byte[] exact = new byte[expected!.Length];
+            BlastCodec.TryDecompress(compressed, exact, out int bytesWritten)
+                .ShouldBeTrue($"TryDecompress should succeed with exact-sized buffer for '{caseId}'");
+            bytesWritten.ShouldBe(expected.Length);
+            AssertBytesEqual(expected, exact, caseId);
+
+            if (expected.Length > 0)
+            {
+                byte[] tooSmall = new byte[expected.Length - 1];
+                BlastCodec.TryDecompress(compressed, tooSmall, out int smallWritten)
+                    .ShouldBeFalse($"TryDecompress should return false when destination is 1 byte short for '{caseId}'");
+                smallWritten.ShouldBe(0);
             }
         }
 
@@ -91,95 +87,56 @@ namespace BlastTests
             if (expectedError is not null)
             {
                 byte[] dest = new byte[65536];
-                OperationStatus status = BlastCodec.Decompress(compressed, dest, out _, out _);
-                status.ShouldBe(OperationStatus.InvalidData);
+                BlastCodec.Decompress(compressed, dest, out _, out _).ShouldBe(OperationStatus.InvalidData);
+                return;
             }
-            else
-            {
-                byte[] dest = new byte[expected!.Length];
-                OperationStatus status = BlastCodec.Decompress(compressed, dest, out int consumed, out int written);
-                status.ShouldBe(OperationStatus.Done);
-                consumed.ShouldBe(compressed.Length);
-                written.ShouldBe(expected.Length);
-                AssertBytesEqual(expected, dest, caseId);
 
-                if (expected.Length > 0)
-                {
-                    byte[] tooSmall = new byte[expected.Length - 1];
-                    OperationStatus smallStatus = BlastCodec.Decompress(compressed, tooSmall, out _, out int partialWritten);
-                    smallStatus.ShouldBe(OperationStatus.DestinationTooSmall);
-                    partialWritten.ShouldBeLessThanOrEqualTo(tooSmall.Length);
-                }
+            byte[] exact = new byte[expected!.Length];
+            BlastCodec.Decompress(compressed, exact, out int consumed, out int written)
+                .ShouldBe(OperationStatus.Done);
+            consumed.ShouldBe(compressed.Length);
+            written.ShouldBe(expected.Length);
+            AssertBytesEqual(expected, exact, caseId);
+
+            if (expected.Length > 0)
+            {
+                byte[] tooSmall = new byte[expected.Length - 1];
+                BlastCodec.Decompress(compressed, tooSmall, out _, out int partialWritten)
+                    .ShouldBe(OperationStatus.DestinationTooSmall);
+                partialWritten.ShouldBeLessThanOrEqualTo(tooSmall.Length);
             }
         }
 
         [Theory]
         [MemberData(nameof(CorpusCases))]
-        public async Task blast_decoder_decompress_async_matches_corpus(string caseId)
-        {
-            var (compressed, expected, expectedError) = LoadCase(caseId);
-
-            if (expectedError is not null)
-            {
-                using var input = new MemoryStream(compressed, writable: false);
-                using var output = new MemoryStream();
-                var ex = await Should.ThrowAsync<BlastException>(async () =>
-                    await new BlastDecoder(input, output).DecompressAsync());
-                ex.Message.ShouldBe(expectedError);
-            }
-            else
+        public Task blast_decoder_decompress_async_matches_corpus(string caseId) =>
+            VerifyAsyncCorpus(caseId, async compressed =>
             {
                 using var input = new MemoryStream(compressed, writable: false);
                 using var output = new MemoryStream();
                 await new BlastDecoder(input, output).DecompressAsync();
-                AssertBytesEqual(expected!, output.ToArray(), caseId);
-            }
-        }
+                return output.ToArray();
+            });
 
         [Theory]
         [MemberData(nameof(CorpusCases))]
-        public void blast_decompression_stream_sync_matches_corpus(string caseId)
-        {
-            var (compressed, expected, expectedError) = LoadCase(caseId);
-
-            if (expectedError is not null)
+        public void blast_decompression_stream_sync_matches_corpus(string caseId) =>
+            VerifySyncCorpus(caseId, compressed =>
             {
                 using var source = new MemoryStream(compressed, writable: false);
                 using var stream = new BlastDecompressionStream(source);
-                var ex = Should.Throw<BlastException>(() => ReadAllSync(stream, chunkSize: 4096));
-                ex.Message.ShouldBe(expectedError);
-            }
-            else
-            {
-                using var source = new MemoryStream(compressed, writable: false);
-                using var stream = new BlastDecompressionStream(source);
-                byte[] actual = ReadAllSync(stream, chunkSize: 4096);
-                AssertBytesEqual(expected!, actual, caseId);
-            }
-        }
+                return ReadAllSync(stream, chunkSize: 4096);
+            });
 
         [Theory]
         [MemberData(nameof(CorpusCases))]
-        public async Task blast_decompression_stream_async_matches_corpus(string caseId)
-        {
-            var (compressed, expected, expectedError) = LoadCase(caseId);
-
-            if (expectedError is not null)
+        public Task blast_decompression_stream_async_matches_corpus(string caseId) =>
+            VerifyAsyncCorpus(caseId, async compressed =>
             {
                 using var source = new MemoryStream(compressed, writable: false);
                 await using var stream = new BlastDecompressionStream(source);
-                var ex = await Should.ThrowAsync<BlastException>(async () =>
-                    await ReadAllAsync(stream, chunkSize: 4096));
-                ex.Message.ShouldBe(expectedError);
-            }
-            else
-            {
-                using var source = new MemoryStream(compressed, writable: false);
-                await using var stream = new BlastDecompressionStream(source);
-                byte[] actual = await ReadAllAsync(stream, chunkSize: 4096);
-                AssertBytesEqual(expected!, actual, caseId);
-            }
-        }
+                return await ReadAllAsync(stream, chunkSize: 4096);
+            });
 
         [Theory]
         [InlineData(1)]
@@ -190,23 +147,9 @@ namespace BlastTests
         [InlineData(65536)]
         public void blast_decompression_stream_sync_handles_varied_read_buffer_sizes(int readBufferSize)
         {
-            string[] representativeCases =
-            [
-                "real-world-test-log",
-                "lorem-medium.ascii-4096",
-                "mixed-256k.binary-4096",
-                "multi-stream",
-                "multi-stream-nonzero-padding",
-                "no-end-marker",
-                "empty.binary-1024",
-                "single-byte.ascii-4096"
-            ];
-
-            foreach (string caseId in representativeCases)
+            foreach (string caseId in RepresentativeVariedBufferCases)
             {
                 var (compressed, expected, _) = LoadCase(caseId);
-
-                // Also throttle underlying source reads on smaller buffers to exercise refill loops.
                 int sourceChunk = readBufferSize <= 13 ? 17 : int.MaxValue;
                 using var source = new ChunkedReadStream(compressed, sourceChunk, yieldAsync: false);
                 using var stream = new BlastDecompressionStream(source);
@@ -225,23 +168,9 @@ namespace BlastTests
         [InlineData(65536)]
         public async Task blast_decompression_stream_async_handles_varied_read_buffer_sizes(int readBufferSize)
         {
-            string[] representativeCases =
-            [
-                "real-world-test-log",
-                "lorem-medium.ascii-4096",
-                "mixed-256k.binary-4096",
-                "multi-stream",
-                "multi-stream-nonzero-padding",
-                "no-end-marker",
-                "empty.binary-1024",
-                "single-byte.ascii-4096"
-            ];
-
-            foreach (string caseId in representativeCases)
+            foreach (string caseId in RepresentativeVariedBufferCases)
             {
                 var (compressed, expected, _) = LoadCase(caseId);
-
-                // Exercise truly asynchronous (yielding) underlying stream completions as well.
                 int sourceChunk = readBufferSize <= 257 ? 53 : 8192;
                 using var source = new ChunkedReadStream(compressed, sourceChunk, yieldAsync: true);
                 await using var stream = new BlastDecompressionStream(source);
@@ -256,7 +185,6 @@ namespace BlastTests
         {
             var (compressed, expected, _) = LoadCase("real-world-test-log");
 
-            // ReadByte() across the whole stream.
             using (var source = new MemoryStream(compressed, writable: false))
             using (var stream = new BlastDecompressionStream(source))
             {
@@ -271,7 +199,6 @@ namespace BlastTests
                 AssertBytesEqual(expected, output.ToArray(), "ReadByte");
             }
 
-            // Read(byte[], offset, count) with non-zero offset.
             using (var source = new MemoryStream(compressed, writable: false))
             using (var stream = new BlastDecompressionStream(source))
             {
@@ -307,72 +234,136 @@ namespace BlastTests
         }
 
         [Fact]
-        public void blast_decompression_stream_zero_length_read_returns_zero()
+        public async Task blast_decompression_stream_zero_length_reads_and_partial_output_semantics()
         {
             var (compressed, expected, _) = LoadCase("single-byte.binary-4096");
-            using var source = new MemoryStream(compressed, writable: false);
-            using var stream = new BlastDecompressionStream(source);
 
-            stream.Read(Span<byte>.Empty).ShouldBe(0);
-            stream.Read(new byte[4], 0, 0).ShouldBe(0);
+            using (var source = new MemoryStream(compressed, writable: false))
+            using (var stream = new BlastDecompressionStream(source))
+            {
+                stream.Read(Span<byte>.Empty).ShouldBe(0);
+                stream.Read(new byte[4], 0, 0).ShouldBe(0);
 
-            byte[] buf = new byte[4];
-            stream.Read(buf).ShouldBe(expected!.Length);
-            buf[0].ShouldBe(expected[0]);
-            stream.Read(buf).ShouldBe(0);
+                byte[] buf = new byte[4];
+                stream.Read(buf).ShouldBe(expected!.Length);
+                buf[0].ShouldBe(expected[0]);
+                stream.Read(buf).ShouldBe(0);
+            }
+
+            using (var source = new MemoryStream(compressed, writable: false))
+            await using (var stream = new BlastDecompressionStream(source))
+            {
+                (await stream.ReadAsync(Memory<byte>.Empty)).ShouldBe(0);
+
+                byte[] buf = new byte[4];
+                (await stream.ReadAsync(buf)).ShouldBe(expected!.Length);
+                buf[0].ShouldBe(expected[0]);
+                (await stream.ReadAsync(buf)).ShouldBe(0);
+            }
+
+            // Partial read: returns available output immediately without blocking for the rest of the buffer.
+            var (mediumCompressed, mediumExpected, _) = LoadCase("real-world-test-log");
+            using (var source = new ChunkedReadStream(mediumCompressed, maxReadSize: 64, yieldAsync: false))
+            using (var stream = new BlastDecompressionStream(source))
+            {
+                byte[] largeBuf = new byte[mediumExpected!.Length * 2];
+                int firstRead = stream.Read(largeBuf);
+                firstRead.ShouldBeGreaterThan(0);
+                firstRead.ShouldBeLessThan(mediumExpected.Length);
+                source.ReadCalls.ShouldBe(1);
+            }
+
+            using (var source = new ChunkedReadStream(mediumCompressed, maxReadSize: 64, yieldAsync: true))
+            await using (var stream = new BlastDecompressionStream(source))
+            {
+                byte[] largeBuf = new byte[mediumExpected!.Length * 2];
+                int firstRead = await stream.ReadAsync(largeBuf);
+                firstRead.ShouldBeGreaterThan(0);
+                firstRead.ShouldBeLessThan(mediumExpected.Length);
+                source.ReadCalls.ShouldBe(1);
+            }
         }
 
         [Fact]
-        public async Task blast_decompression_stream_zero_length_read_async_returns_zero()
+        public async Task blast_decompression_stream_repeated_reads_after_error_throw_consistently()
         {
-            var (compressed, expected, _) = LoadCase("single-byte.binary-4096");
-            using var source = new MemoryStream(compressed, writable: false);
-            await using var stream = new BlastDecompressionStream(source);
+            byte[] invalidHeader = { 0x02, 0x04 };
 
-            (await stream.ReadAsync(Memory<byte>.Empty)).ShouldBe(0);
+            using (var source = new MemoryStream(invalidHeader, writable: false))
+            using (var stream = new BlastDecompressionStream(source))
+            {
+                byte[] buf = new byte[16];
+                Should.Throw<BlastException>(() => stream.Read(buf))
+                    .Message.ShouldBe(BlastException.LiteralFlagMessage);
+                Should.Throw<BlastException>(() => stream.Read(buf))
+                    .Message.ShouldBe(BlastException.LiteralFlagMessage);
+            }
 
-            byte[] buf = new byte[4];
-            (await stream.ReadAsync(buf)).ShouldBe(expected!.Length);
-            buf[0].ShouldBe(expected[0]);
-            (await stream.ReadAsync(buf)).ShouldBe(0);
+            using (var source = new MemoryStream(invalidHeader, writable: false))
+            await using (var stream = new BlastDecompressionStream(source))
+            {
+                byte[] buf = new byte[16];
+                (await Should.ThrowAsync<BlastException>(async () => _ = await stream.ReadAsync(buf)))
+                    .Message.ShouldBe(BlastException.LiteralFlagMessage);
+                (await Should.ThrowAsync<BlastException>(async () => _ = await stream.ReadAsync(buf)))
+                    .Message.ShouldBe(BlastException.LiteralFlagMessage);
+            }
         }
 
         [Fact]
-        public void blast_decompression_stream_options_control_concatenation_and_end_marker()
+        public async Task options_control_concatenation_and_end_marker_across_all_apis()
         {
-            // Concatenated streams: stop after first stream when AllowConcatenatedStreams is false.
             byte[] streamA = { 0x00, 0x04, 0x82, 0x24, 0x25, 0x8f, 0x80, 0x7f };
             byte[] streamB = { 0x00, 0x04, 0x82, 0x00 };
             byte[] combined = streamA.Concat(streamB).ToArray();
+            byte[] expectedA = Encoding.ASCII.GetBytes("AIAIAIAIAIAIA");
 
+            // Defaults match legacy BlastDecoder.Decompress() (both options true).
+            BlastDecompressOptions.Default.AllowConcatenatedStreams.ShouldBeTrue();
+            BlastDecompressOptions.Default.AllowMissingEndMarker.ShouldBeTrue();
+            BlastCodec.Decompress(combined).ShouldBe(Encoding.ASCII.GetBytes("AIAIAIAIAIAIAA"));
+            BlastCodec.Decompress(streamB).ShouldBe(Encoding.ASCII.GetBytes("A"));
+
+            // AllowConcatenatedStreams = false stops after the first stream across every API.
             var singleStreamOptions = new BlastDecompressOptions { AllowConcatenatedStreams = false };
-
-            BlastCodec.Decompress(combined, singleStreamOptions)
-                .ShouldBe(Encoding.ASCII.GetBytes("AIAIAIAIAIAIA"));
+            BlastCodec.Decompress(combined, singleStreamOptions).ShouldBe(expectedA);
 
             byte[] dest = new byte[32];
             BlastCodec.TryDecompress(combined, dest, out int written, singleStreamOptions).ShouldBeTrue();
-            Encoding.ASCII.GetString(dest, 0, written).ShouldBe("AIAIAIAIAIAIA");
+            dest.AsSpan(0, written).ToArray().ShouldBe(expectedA);
 
             BlastCodec.Decompress(combined, dest, out int consumed, out written, singleStreamOptions)
                 .ShouldBe(OperationStatus.Done);
             consumed.ShouldBe(streamA.Length);
-            written.ShouldBe(13);
+            written.ShouldBe(expectedA.Length);
 
             using (var source = new MemoryStream(combined, writable: false))
             using (var stream = new BlastDecompressionStream(source, singleStreamOptions))
             {
-                ReadAllSync(stream, 64).ShouldBe(Encoding.ASCII.GetBytes("AIAIAIAIAIAIA"));
+                ReadAllSync(stream, 64).ShouldBe(expectedA);
+            }
+
+            using (var source = new ChunkedReadStream(combined, maxReadSize: 4, yieldAsync: true))
+            await using (var stream = new BlastDecompressionStream(source, singleStreamOptions))
+            {
+                (await ReadAllAsync(stream, 64)).ShouldBe(expectedA);
             }
 
             using (var input = new MemoryStream(combined, writable: false))
             using (var output = new MemoryStream())
             {
                 new BlastDecoder(input, output, singleStreamOptions).Decompress();
-                output.ToArray().ShouldBe(Encoding.ASCII.GetBytes("AIAIAIAIAIAIA"));
+                output.ToArray().ShouldBe(expectedA);
             }
 
-            // Missing end marker rejected when AllowMissingEndMarker is false.
+            using (var input = new MemoryStream(combined, writable: false))
+            using (var output = new MemoryStream())
+            {
+                await new BlastDecoder(input, output, singleStreamOptions).DecompressAsync();
+                output.ToArray().ShouldBe(expectedA);
+            }
+
+            // AllowMissingEndMarker = false rejects streams lacking an end marker across every API.
             var strictOptions = new BlastDecompressOptions { AllowMissingEndMarker = false };
             Should.Throw<BlastException>(() => BlastCodec.Decompress(streamB, strictOptions))
                 .Message.ShouldBe(BlastException.OutOfInputMessage);
@@ -388,44 +379,34 @@ namespace BlastTests
                     .Message.ShouldBe(BlastException.OutOfInputMessage);
             }
 
+            using (var source = new ChunkedReadStream(streamB, maxReadSize: 2, yieldAsync: true))
+            await using (var stream = new BlastDecompressionStream(source, strictOptions))
+            {
+                (await Should.ThrowAsync<BlastException>(async () => _ = await ReadAllAsync(stream, 64)))
+                    .Message.ShouldBe(BlastException.OutOfInputMessage);
+            }
+
             using (var input = new MemoryStream(streamB, writable: false))
             using (var output = new MemoryStream())
             {
                 Should.Throw<BlastException>(() => new BlastDecoder(input, output, strictOptions).Decompress())
                     .Message.ShouldBe(BlastException.OutOfInputMessage);
             }
-        }
-
-        [Fact]
-        public async Task blast_decoder_decompress_async_honours_options()
-        {
-            byte[] streamA = { 0x00, 0x04, 0x82, 0x24, 0x25, 0x8f, 0x80, 0x7f };
-            byte[] streamB = { 0x00, 0x04, 0x82, 0x00 };
-            byte[] combined = streamA.Concat(streamB).ToArray();
-
-            using (var input = new MemoryStream(combined, writable: false))
-            using (var output = new MemoryStream())
-            {
-                var options = new BlastDecompressOptions { AllowConcatenatedStreams = false };
-                await new BlastDecoder(input, output, options).DecompressAsync();
-                output.ToArray().ShouldBe(Encoding.ASCII.GetBytes("AIAIAIAIAIAIA"));
-            }
 
             using (var input = new MemoryStream(streamB, writable: false))
             using (var output = new MemoryStream())
             {
-                var options = new BlastDecompressOptions { AllowMissingEndMarker = false };
-                var ex = await Should.ThrowAsync<BlastException>(async () =>
-                    await new BlastDecoder(input, output, options).DecompressAsync());
-                ex.Message.ShouldBe(BlastException.OutOfInputMessage);
+                (await Should.ThrowAsync<BlastException>(async () =>
+                    await new BlastDecoder(input, output, strictOptions).DecompressAsync()))
+                    .Message.ShouldBe(BlastException.OutOfInputMessage);
             }
         }
 
         [Fact]
         public async Task cancellation_in_decompress_async_throws_operation_canceled_and_releases_buffers()
         {
-            // Pre-cancelled token.
             var (compressed, _, _) = LoadCase("lorem-medium.binary-4096");
+
             using (var preCts = new CancellationTokenSource())
             {
                 preCts.Cancel();
@@ -435,7 +416,6 @@ namespace BlastTests
                     await new BlastDecoder(input, output).DecompressAsync(preCts.Token));
             }
 
-            // Mid-stream cancellation during underlying ReadAsync.
             using (var cts = new CancellationTokenSource())
             {
                 using var input = new CancellingReadStream(compressed, cancelOnReadNumber: 2, cts);
@@ -444,7 +424,6 @@ namespace BlastTests
                     await new BlastDecoder(input, output).DecompressAsync(cts.Token));
             }
 
-            // Mid-stream cancellation during underlying WriteAsync.
             using (var cts = new CancellationTokenSource())
             {
                 using var input = new MemoryStream(compressed, writable: false);
@@ -459,7 +438,6 @@ namespace BlastTests
         {
             var (compressed, _, _) = LoadCase("lorem-medium.binary-4096");
 
-            // Pre-cancelled token on Memory<byte> overload and byte[] overload.
             using (var preCts = new CancellationTokenSource())
             {
                 preCts.Cancel();
@@ -475,7 +453,6 @@ namespace BlastTests
                     await stream.FlushAsync(preCts.Token));
             }
 
-            // Mid-stream cancellation while underlying stream awaits data; DisposeAsync still returns buffers cleanly.
             using (var cts = new CancellationTokenSource())
             {
                 using var source = new CancellingReadStream(compressed, cancelOnReadNumber: 2, cts);
@@ -505,14 +482,14 @@ namespace BlastTests
                 stream.ReadByte().ShouldBe((byte)'A');
             }
 
-            trackedClosedSync.Disposed.ShouldBeTrue();
+            trackedClosedSync.DisposeCount.ShouldBe(1);
 
-            // leaveOpen: true keeps underlying stream open on Dispose.
+            // leaveOpen: true keeps underlying stream open on Dispose and double-Dispose is idempotent.
             var trackedOpenSync = new TrackingStream(compressed);
             var streamLeaveOpen = new BlastDecompressionStream(trackedOpenSync, leaveOpen: true);
             streamLeaveOpen.Dispose();
-            streamLeaveOpen.Dispose(); // Idempotent double-dispose.
-            trackedOpenSync.Disposed.ShouldBeFalse();
+            streamLeaveOpen.Dispose();
+            trackedOpenSync.DisposeCount.ShouldBe(0);
             streamLeaveOpen.CanRead.ShouldBeFalse();
 
             // Disposed stream throws ObjectDisposedException on read/flush/BaseStream.
@@ -525,23 +502,33 @@ namespace BlastTests
             Should.Throw<ObjectDisposedException>(() => streamLeaveOpen.ReadAsync(new byte[4].AsMemory()));
             Should.Throw<ObjectDisposedException>(() => streamLeaveOpen.ReadAsync(new byte[4], 0, 4, CancellationToken.None));
 
-            // leaveOpen: false calls DisposeAsync on underlying stream when DisposeAsync is invoked.
+            // leaveOpen: false invokes DisposeAsync once on underlying stream; mixed Dispose + DisposeAsync is idempotent.
             var trackedClosedAsync = new TrackingStream(compressed);
-            await using (var asyncStream = new BlastDecompressionStream(trackedClosedAsync, leaveOpen: false))
-            {
-                byte[] buf = new byte[4];
-                (await asyncStream.ReadAsync(buf)).ShouldBe(1);
-            }
+            var asyncStream = new BlastDecompressionStream(trackedClosedAsync, leaveOpen: false);
+            byte[] buf = new byte[4];
+            (await asyncStream.ReadAsync(buf)).ShouldBe(1);
+            await asyncStream.DisposeAsync();
+            asyncStream.Dispose();
+            await asyncStream.DisposeAsync();
 
-            trackedClosedAsync.DisposedAsync.ShouldBeTrue();
+            trackedClosedAsync.DisposeAsyncCount.ShouldBe(1);
+            trackedClosedAsync.DisposeCount.ShouldBe(0);
+
+            // Concurrent Dispose and DisposeAsync dispose the underlying stream exactly once.
+            var trackedConcurrent = new TrackingStream(compressed);
+            var concurrentStream = new BlastDecompressionStream(trackedConcurrent, leaveOpen: false);
+            var t1 = Task.Run(() => concurrentStream.Dispose());
+            var t2 = Task.Run(async () => await concurrentStream.DisposeAsync());
+            await Task.WhenAll(t1, t2);
+            (trackedConcurrent.DisposeCount + trackedConcurrent.DisposeAsyncCount).ShouldBe(1);
 
             // leaveOpen: true leaves underlying stream open on DisposeAsync.
             var trackedOpenAsync = new TrackingStream(compressed);
             var asyncLeaveOpen = new BlastDecompressionStream(trackedOpenAsync, leaveOpen: true);
             await asyncLeaveOpen.DisposeAsync();
-            await asyncLeaveOpen.DisposeAsync(); // Idempotent double-DisposeAsync.
-            trackedOpenAsync.Disposed.ShouldBeFalse();
-            trackedOpenAsync.DisposedAsync.ShouldBeFalse();
+            await asyncLeaveOpen.DisposeAsync();
+            trackedOpenAsync.DisposeCount.ShouldBe(0);
+            trackedOpenAsync.DisposeAsyncCount.ShouldBe(0);
             asyncLeaveOpen.CanRead.ShouldBeFalse();
         }
 
@@ -573,11 +560,9 @@ namespace BlastTests
             Should.Throw<NotSupportedException>(() => stream.WriteAsync(new byte[1], 0, 1, CancellationToken.None));
             Should.Throw<NotSupportedException>(() => stream.WriteAsync(ReadOnlyMemory<byte>.Empty, CancellationToken.None));
 
-            // Flush / FlushAsync are no-ops while open.
             stream.Flush();
             await stream.FlushAsync(CancellationToken.None);
 
-            // Buffer argument validation.
             Should.Throw<ArgumentNullException>(() => stream.Read(null!, 0, 0));
             Should.Throw<ArgumentOutOfRangeException>(() => stream.Read(new byte[4], -1, 1));
             Should.Throw<ArgumentOutOfRangeException>(() => stream.Read(new byte[4], 0, 5));
@@ -608,8 +593,6 @@ namespace BlastTests
         [Fact]
         public async Task blast_decompression_stream_handles_output_larger_than_buffer_with_buffered_input()
         {
-            // run-100k compresses to ~250 bytes: entire compressed input fits in one refill,
-            // exercising the zero-allocation synchronous ReadAsync fast path across many calls.
             var (compressed, expected, _) = LoadCase("run-100k.binary-4096");
             compressed.Length.ShouldBeLessThan(16384);
 
@@ -635,6 +618,113 @@ namespace BlastTests
 
             totalCalls.ShouldBeGreaterThan(50);
             AssertBytesEqual(expected!, ms.ToArray(), "run-100k-fast-path");
+        }
+
+        [Fact]
+        public async Task readme_usage_examples_compile_and_run()
+        {
+            byte[] compressedBytes = { 0x00, 0x04, 0x82, 0x24, 0x25, 0x8f, 0x80, 0x7f };
+            byte[] expected = Encoding.ASCII.GetBytes("AIAIAIAIAIAIA");
+            CancellationToken cancellationToken = CancellationToken.None;
+
+            // Compatible stream-to-stream decoder
+            using (var sourceStream = new MemoryStream(compressedBytes, writable: false))
+            using (var destinationStream = new MemoryStream())
+            {
+                new BlastDecoder(sourceStream, destinationStream).Decompress();
+                destinationStream.ToArray().ShouldBe(expected);
+            }
+
+            // Asynchronous stream-to-stream decoder
+            using (var sourceStream = new MemoryStream(compressedBytes, writable: false))
+            using (var destinationStream = new MemoryStream())
+            {
+                var options = new BlastDecompressOptions
+                {
+                    AllowConcatenatedStreams = true,
+                    AllowMissingEndMarker = true
+                };
+
+                await new BlastDecoder(sourceStream, destinationStream, options)
+                    .DecompressAsync(cancellationToken);
+                destinationStream.ToArray().ShouldBe(expected);
+            }
+
+            // Readable decompressing stream (sync + async)
+            using (var sourceStream = new MemoryStream(compressedBytes, writable: false))
+            using (var destinationStream = new MemoryStream())
+            {
+                using (var decompressor = new BlastDecompressionStream(sourceStream, leaveOpen: true))
+                {
+                    decompressor.CopyTo(destinationStream);
+                }
+
+                destinationStream.ToArray().ShouldBe(expected);
+            }
+
+            using (var sourceStream = new MemoryStream(compressedBytes, writable: false))
+            using (var destinationStream = new MemoryStream())
+            {
+                await using (var decompressor = new BlastDecompressionStream(sourceStream, leaveOpen: true))
+                {
+                    byte[] buffer = new byte[16384];
+                    int bytesRead;
+                    while ((bytesRead = await decompressor.ReadAsync(buffer.AsMemory(), cancellationToken)) > 0)
+                    {
+                        await destinationStream.WriteAsync(buffer.AsMemory(0, bytesRead), cancellationToken);
+                    }
+                }
+
+                destinationStream.ToArray().ShouldBe(expected);
+            }
+
+            // In-memory helpers
+            ReadOnlySpan<byte> compressedSpan = compressedBytes;
+            byte[] decompressed = BlastCodec.Decompress(compressedSpan);
+            decompressed.ShouldBe(expected);
+
+            Span<byte> destinationSpan = new byte[expected.Length];
+            BlastCodec.TryDecompress(compressedSpan, destinationSpan, out int bytesWritten).ShouldBeTrue();
+            destinationSpan[..bytesWritten].ToArray().ShouldBe(expected);
+
+            OperationStatus status = BlastCodec.Decompress(
+                compressedSpan,
+                destinationSpan,
+                out int bytesConsumed,
+                out int written);
+            status.ShouldBe(OperationStatus.Done);
+            bytesConsumed.ShouldBe(compressedBytes.Length);
+            written.ShouldBe(expected.Length);
+        }
+
+        private static void VerifySyncCorpus(string caseId, Func<byte[], byte[]> decode)
+        {
+            var (compressed, expected, expectedError) = LoadCase(caseId);
+
+            if (expectedError is not null)
+            {
+                Should.Throw<BlastException>(() => decode(compressed))
+                    .Message.ShouldBe(expectedError);
+            }
+            else
+            {
+                AssertBytesEqual(expected!, decode(compressed), caseId);
+            }
+        }
+
+        private static async Task VerifyAsyncCorpus(string caseId, Func<byte[], Task<byte[]>> decodeAsync)
+        {
+            var (compressed, expected, expectedError) = LoadCase(caseId);
+
+            if (expectedError is not null)
+            {
+                (await Should.ThrowAsync<BlastException>(async () => _ = await decodeAsync(compressed)))
+                    .Message.ShouldBe(expectedError);
+            }
+            else
+            {
+                AssertBytesEqual(expected!, await decodeAsync(compressed), caseId);
+            }
         }
 
         private static byte[] ReadAllSync(Stream stream, int chunkSize)
@@ -774,7 +864,20 @@ namespace BlastTests
             public string? ExpectedError { get; set; }
         }
 
-        private sealed class ChunkedReadStream : Stream
+        private abstract class ReadOnlyTestStream : Stream
+        {
+            public override bool CanRead => true;
+            public override bool CanSeek => false;
+            public override bool CanWrite => false;
+            public override long Length => throw new NotSupportedException();
+            public override long Position { get => throw new NotSupportedException(); set => throw new NotSupportedException(); }
+            public override void Flush() { }
+            public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+            public override void SetLength(long value) => throw new NotSupportedException();
+            public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+        }
+
+        private sealed class ChunkedReadStream : ReadOnlyTestStream
         {
             private readonly byte[] _data;
             private readonly int _maxReadSize;
@@ -788,18 +891,11 @@ namespace BlastTests
                 _yieldAsync = yieldAsync;
             }
 
-            public override bool CanRead => true;
-            public override bool CanSeek => false;
-            public override bool CanWrite => false;
-            public override long Length => throw new NotSupportedException();
-            public override long Position { get => throw new NotSupportedException(); set => throw new NotSupportedException(); }
-            public override void Flush() { }
-            public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
-            public override void SetLength(long value) => throw new NotSupportedException();
-            public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+            public int ReadCalls { get; private set; }
 
             public override int Read(byte[] buffer, int offset, int count)
             {
+                ReadCalls++;
                 int remaining = _data.Length - _pos;
                 if (remaining == 0)
                 {
@@ -814,6 +910,7 @@ namespace BlastTests
 
             public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
             {
+                ReadCalls++;
                 cancellationToken.ThrowIfCancellationRequested();
                 if (_yieldAsync)
                 {
@@ -834,7 +931,7 @@ namespace BlastTests
             }
         }
 
-        private sealed class CancellingReadStream : Stream
+        private sealed class CancellingReadStream : ReadOnlyTestStream
         {
             private readonly byte[] _data;
             private readonly int _cancelOnReadNumber;
@@ -849,15 +946,6 @@ namespace BlastTests
                 _cts = cts;
             }
 
-            public override bool CanRead => true;
-            public override bool CanSeek => false;
-            public override bool CanWrite => false;
-            public override long Length => throw new NotSupportedException();
-            public override long Position { get => throw new NotSupportedException(); set => throw new NotSupportedException(); }
-            public override void Flush() { }
-            public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
-            public override void SetLength(long value) => throw new NotSupportedException();
-            public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
             public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
 
             public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
@@ -878,7 +966,7 @@ namespace BlastTests
             }
         }
 
-        private sealed class CancellingWriteStream : Stream
+        private sealed class CancellingWriteStream : WriteOnlyStream
         {
             private readonly int _cancelOnWriteNumber;
             private readonly CancellationTokenSource _cts;
@@ -889,17 +977,6 @@ namespace BlastTests
                 _cancelOnWriteNumber = cancelOnWriteNumber;
                 _cts = cts;
             }
-
-            public override bool CanRead => false;
-            public override bool CanSeek => false;
-            public override bool CanWrite => true;
-            public override long Length => throw new NotSupportedException();
-            public override long Position { get => throw new NotSupportedException(); set => throw new NotSupportedException(); }
-            public override void Flush() { }
-            public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
-            public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
-            public override void SetLength(long value) => throw new NotSupportedException();
-            public override void Write(byte[] buffer, int offset, int count) { }
 
             public override async ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default)
             {
@@ -915,28 +992,35 @@ namespace BlastTests
 
         private sealed class TrackingStream : MemoryStream
         {
+            private int _disposeCount;
+            private int _disposeAsyncCount;
+
             public TrackingStream(byte[] data)
                 : base(data, writable: false)
             {
             }
 
-            public bool Disposed { get; private set; }
-            public bool DisposedAsync { get; private set; }
+            public int DisposeCount => Volatile.Read(ref _disposeCount);
+            public int DisposeAsyncCount => Volatile.Read(ref _disposeAsyncCount);
 
             protected override void Dispose(bool disposing)
             {
-                Disposed = true;
+                if (disposing)
+                {
+                    Interlocked.Increment(ref _disposeCount);
+                }
+
                 base.Dispose(disposing);
             }
 
             public override ValueTask DisposeAsync()
             {
-                DisposedAsync = true;
-                return base.DisposeAsync();
+                Interlocked.Increment(ref _disposeAsyncCount);
+                return ValueTask.CompletedTask;
             }
         }
 
-        private sealed class WriteOnlyStream : Stream
+        private class WriteOnlyStream : Stream
         {
             public override bool CanRead => false;
             public override bool CanSeek => false;

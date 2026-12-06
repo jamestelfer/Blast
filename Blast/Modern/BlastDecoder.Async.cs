@@ -40,16 +40,20 @@ namespace Blast
             cancellationToken.ThrowIfCancellationRequested();
 
             byte[] inputBuffer = ArrayPool<byte>.Shared.Rent(InputBufferSize);
-            byte[] outputBuffer = ArrayPool<byte>.Shared.Rent(OutputBufferSize);
-            byte[] windowBuffer = ArrayPool<byte>.Shared.Rent(MAX_WIN);
-
-            BlastDecoderCore core = BlastDecoderCore.Create(
-                window: windowBuffer,
-                multiStream: _allowConcatenatedStreams,
-                allowMissingEndMarker: _allowMissingEndMarker);
+            byte[]? outputBuffer = null;
+            byte[]? windowBuffer = null;
+            BlastDecoderCore core = default;
 
             try
             {
+                outputBuffer = ArrayPool<byte>.Shared.Rent(OutputBufferSize);
+                windowBuffer = ArrayPool<byte>.Shared.Rent(MAX_WIN);
+
+                core = BlastDecoderCore.Create(
+                    window: windowBuffer,
+                    multiStream: _allowConcatenatedStreams,
+                    allowMissingEndMarker: _allowMissingEndMarker);
+
                 int inputOffset = 0;
                 int inputCount = 0;
                 bool isFinalBlock = false;
@@ -95,15 +99,7 @@ namespace Blast
                             continue;
 
                         case DecodeStatus.NeedMoreInput:
-                            if (inputCount > 0 && inputOffset > 0)
-                            {
-                                Buffer.BlockCopy(inputBuffer, inputOffset, inputBuffer, 0, inputCount);
-                                inputOffset = 0;
-                            }
-                            else if (inputCount == 0)
-                            {
-                                inputOffset = 0;
-                            }
+                            CompactInputBuffer(inputBuffer, ref inputOffset, inputCount);
 
                             int bytesRead = await _inputStream
                                 .ReadAsync(inputBuffer.AsMemory(inputCount, InputBufferSize - inputCount), cancellationToken)
@@ -127,8 +123,16 @@ namespace Blast
             finally
             {
                 core.Dispose();
-                ArrayPool<byte>.Shared.Return(windowBuffer, clearArray: false);
-                ArrayPool<byte>.Shared.Return(outputBuffer, clearArray: false);
+                if (windowBuffer is not null)
+                {
+                    ArrayPool<byte>.Shared.Return(windowBuffer, clearArray: false);
+                }
+
+                if (outputBuffer is not null)
+                {
+                    ArrayPool<byte>.Shared.Return(outputBuffer, clearArray: false);
+                }
+
                 ArrayPool<byte>.Shared.Return(inputBuffer, clearArray: false);
             }
         }

@@ -128,15 +128,7 @@ namespace Blast
                             continue;
 
                         case DecodeStatus.NeedMoreInput:
-                            if (inputCount > 0 && inputOffset > 0)
-                            {
-                                Buffer.BlockCopy(inputBuffer, inputOffset, inputBuffer, 0, inputCount);
-                                inputOffset = 0;
-                            }
-                            else if (inputCount == 0)
-                            {
-                                inputOffset = 0;
-                            }
+                            CompactInputBuffer(inputBuffer, ref inputOffset, inputCount);
 
                             int bytesRead = _inputStream.Read(
                                 inputBuffer,
@@ -164,6 +156,19 @@ namespace Blast
                 ArrayPool<byte>.Shared.Return(windowBuffer, clearArray: false);
                 ArrayPool<byte>.Shared.Return(outputBuffer, clearArray: false);
                 ArrayPool<byte>.Shared.Return(inputBuffer, clearArray: false);
+            }
+        }
+
+        internal static void CompactInputBuffer(byte[] inputBuffer, ref int inputOffset, int inputCount)
+        {
+            if (inputCount > 0 && inputOffset > 0)
+            {
+                Buffer.BlockCopy(inputBuffer, inputOffset, inputBuffer, 0, inputCount);
+                inputOffset = 0;
+            }
+            else if (inputCount == 0)
+            {
+                inputOffset = 0;
             }
         }
 
