@@ -22,7 +22,14 @@ namespace BlastTests
             PropertyNameCaseInsensitive = true
         };
 
+        private static readonly Lazy<CorpusManifest> Manifest = new(LoadManifest);
+
         public static IEnumerable<object[]> CorpusCases()
+        {
+            return Manifest.Value.Entries.Select(entry => new object[] { entry.Id });
+        }
+
+        private static CorpusManifest LoadManifest()
         {
             var corpusDir = GetCorpusDirectory();
             var manifestPath = Path.Combine(corpusDir, "manifest.json");
@@ -33,23 +40,9 @@ namespace BlastTests
             entries.ShouldNotBeNull("Corpus manifest must deserialise to a list of entries");
             entries.ShouldNotBeEmpty("Corpus manifest must contain at least one entry");
 
-            foreach (var entry in entries)
-            {
-                yield return new object[] { entry.Id };
-            }
+            var byId = entries.ToDictionary(e => e.Id, StringComparer.Ordinal);
+            return new CorpusManifest(corpusDir, entries, byId);
         }
-
-        private static readonly Lazy<Dictionary<string, CorpusManifestEntry>> ManifestById = new(() =>
-        {
-            var corpusDir = GetCorpusDirectory();
-            var manifestPath = Path.Combine(corpusDir, "manifest.json");
-            var entries = JsonSerializer.Deserialize<List<CorpusManifestEntry>>(
-                File.ReadAllText(manifestPath),
-                ManifestJsonOptions);
-
-            entries.ShouldNotBeNull("Corpus manifest must deserialise to a list of entries");
-            return entries.ToDictionary(e => e.Id, StringComparer.Ordinal);
-        });
 
         [Fact]
         public void basic_decompression_from_example()
@@ -101,10 +94,10 @@ namespace BlastTests
         [MemberData(nameof(CorpusCases))]
         public void decompress_corpus_case(string caseId)
         {
-            var corpusDir = GetCorpusDirectory();
-            var entry = ManifestById.Value[caseId];
+            var manifest = Manifest.Value;
+            var entry = manifest.ById[caseId];
 
-            var compressedPath = Path.Combine(corpusDir, entry.Compressed);
+            var compressedPath = Path.Combine(manifest.Directory, entry.Compressed);
             File.Exists(compressedPath).ShouldBeTrue($"Compressed file '{compressedPath}' must exist");
 
             byte[] compressed = File.ReadAllBytes(compressedPath);
@@ -121,7 +114,7 @@ namespace BlastTests
             {
                 entry.Expected.ShouldNotBeNull($"Normal case '{entry.Id}' must specify an expected output file");
 
-                var expectedPath = Path.Combine(corpusDir, entry.Expected);
+                var expectedPath = Path.Combine(manifest.Directory, entry.Expected);
                 File.Exists(expectedPath).ShouldBeTrue($"Expected output file '{expectedPath}' must exist");
 
                 byte[] expected = File.ReadAllBytes(expectedPath);
@@ -143,7 +136,7 @@ namespace BlastTests
             }
         }
 
-        private static int GetStreamOffset(byte[] input, string? container)
+        private static int GetStreamOffset(byte[] input, string container)
         {
             return container switch
             {
@@ -199,6 +192,11 @@ namespace BlastTests
                 $"Corpus directory 'test-data' with manifest.json not found relative to '{assemblyDir}' or '{Environment.CurrentDirectory}'.");
         }
 
+        private sealed record CorpusManifest(
+            string Directory,
+            List<CorpusManifestEntry> Entries,
+            Dictionary<string, CorpusManifestEntry> ById);
+
         private sealed class CorpusManifestEntry
         {
             [JsonPropertyName("id")]
@@ -208,13 +206,13 @@ namespace BlastTests
             public string Compressed { get; set; } = string.Empty;
 
             [JsonPropertyName("container")]
-            public string? Container { get; set; }
+            public string Container { get; set; }
 
             [JsonPropertyName("expected")]
-            public string? Expected { get; set; }
+            public string Expected { get; set; }
 
             [JsonPropertyName("expectedError")]
-            public string? ExpectedError { get; set; }
+            public string ExpectedError { get; set; }
         }
     }
 }

@@ -293,7 +293,7 @@ Both Mark Adler's `blast.c` and `BlastDecoder` produce the exact original bytes.
 
 ## Verification
 
-Every case was checked with three independent decoders.
+The 50 generated, edge, error and DATASUS cases were checked with three independent decoders; `real-world/test.log` was checked with Decoders 2 and 3.
 
 - **Decoder 1:** `explode.c` from StormLib, through the corrected runner.
 - **Decoder 2:** Mark Adler's `blast.c` 1.1 (`Blast/reference-code/blast.c`), through a harness that feeds input one byte at a time.
@@ -308,7 +308,7 @@ The checks were:
    For multi-stream files, each header is read at the stream offsets reported by Decoder 2.
 3. Decoder 3 produces exactly the expected bytes, or raises a `BlastException` with exactly the expected message.
 
-All 50 cases pass checks 1, 2 and 3, with these exceptions in Decoder 1:
+All 51 cases pass checks 2 and 3, and all 50 generated, edge, error and DATASUS cases pass check 1, with these exceptions in Decoder 1:
 
 - `explode()` rejects any input of 4 bytes or fewer with `CMP_BAD_DATA` before decoding.
   The `empty` streams are exactly 4 bytes.
