@@ -1,2 +1,3 @@
 [tools]
 dotnet = "10"
+just = "1.59"
