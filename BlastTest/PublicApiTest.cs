@@ -38,10 +38,12 @@ namespace BlastTests
                 "Blast.BlastException"
             };
 #else
-            // net10.0 currently exposes the same surface as netstandard2.0; #26 will widen this list.
             new[]
             {
+                "Blast.BlastCodec",
                 "Blast.BlastDecoder",
+                "Blast.BlastDecompressOptions",
+                "Blast.BlastDecompressionStream",
                 "Blast.BlastException"
             };
 #endif
@@ -55,11 +57,12 @@ namespace BlastTests
                 "method public System.Void Decompress()"
             };
 #else
-            // net10.0 currently exposes the same surface as netstandard2.0; #26 will add modern members here.
             new[]
             {
                 "const public System.Int32 MAX_WIN = 4096",
                 "ctor public .ctor(System.IO.Stream inputStream, System.IO.Stream outputStream)",
+                "ctor public .ctor(System.IO.Stream inputStream, System.IO.Stream outputStream, Blast.BlastDecompressOptions options)",
+                "method public System.Threading.Tasks.ValueTask DecompressAsync(System.Threading.CancellationToken cancellationToken)",
                 "method public System.Void Decompress()"
             };
 #endif
@@ -117,6 +120,81 @@ namespace BlastTests
                 });
         }
 
+#if !BLAST_NETSTANDARD20
+        [Fact]
+        public void blast_decompress_options_public_surface_is_pinned()
+        {
+            AssertPublicSurface(
+                typeof(BlastDecompressOptions),
+                expectedBaseType: typeof(object),
+                expectedSealed: true,
+                expectedAbstract: false,
+                expectedMembers: new[]
+                {
+                    "ctor public .ctor()",
+                    "method public System.Boolean get_AllowConcatenatedStreams()",
+                    "method public System.Boolean get_AllowMissingEndMarker()",
+                    "method public System.Void set_AllowConcatenatedStreams(System.Boolean value)",
+                    "method public System.Void set_AllowMissingEndMarker(System.Boolean value)",
+                    "method public static Blast.BlastDecompressOptions get_Default()"
+                });
+        }
+
+        [Fact]
+        public void blast_codec_public_surface_is_pinned()
+        {
+            AssertPublicSurface(
+                typeof(BlastCodec),
+                expectedBaseType: typeof(object),
+                expectedSealed: true,
+                expectedAbstract: true,
+                expectedMembers: new[]
+                {
+                    "method public static System.Boolean TryDecompress(System.ReadOnlySpan`1[System.Byte] source, System.Span`1[System.Byte] destination, System.Int32& bytesWritten, Blast.BlastDecompressOptions options)",
+                    "method public static System.Buffers.OperationStatus Decompress(System.ReadOnlySpan`1[System.Byte] source, System.Span`1[System.Byte] destination, System.Int32& bytesConsumed, System.Int32& bytesWritten, Blast.BlastDecompressOptions options)",
+                    "method public static System.Byte[] Decompress(System.ReadOnlySpan`1[System.Byte] source, Blast.BlastDecompressOptions options)"
+                });
+        }
+
+        [Fact]
+        public void blast_decompression_stream_public_surface_is_pinned()
+        {
+            AssertPublicSurface(
+                typeof(BlastDecompressionStream),
+                expectedBaseType: typeof(Stream),
+                expectedSealed: true,
+                expectedAbstract: false,
+                expectedMembers: new[]
+                {
+                    "ctor public .ctor(System.IO.Stream stream, Blast.BlastDecompressOptions options, System.Boolean leaveOpen)",
+                    "ctor public .ctor(System.IO.Stream stream, System.Boolean leaveOpen)",
+                    "method protected System.Void Dispose(System.Boolean disposing)",
+                    "method public System.Boolean get_CanRead()",
+                    "method public System.Boolean get_CanSeek()",
+                    "method public System.Boolean get_CanWrite()",
+                    "method public System.IO.Stream get_BaseStream()",
+                    "method public System.Int32 Read(System.Byte[] buffer, System.Int32 offset, System.Int32 count)",
+                    "method public System.Int32 Read(System.Span`1[System.Byte] buffer)",
+                    "method public System.Int32 ReadByte()",
+                    "method public System.Int64 Seek(System.Int64 offset, System.IO.SeekOrigin origin)",
+                    "method public System.Int64 get_Length()",
+                    "method public System.Int64 get_Position()",
+                    "method public System.Threading.Tasks.Task FlushAsync(System.Threading.CancellationToken cancellationToken)",
+                    "method public System.Threading.Tasks.Task WriteAsync(System.Byte[] buffer, System.Int32 offset, System.Int32 count, System.Threading.CancellationToken cancellationToken)",
+                    "method public System.Threading.Tasks.Task`1[System.Int32] ReadAsync(System.Byte[] buffer, System.Int32 offset, System.Int32 count, System.Threading.CancellationToken cancellationToken)",
+                    "method public System.Threading.Tasks.ValueTask DisposeAsync()",
+                    "method public System.Threading.Tasks.ValueTask WriteAsync(System.ReadOnlyMemory`1[System.Byte] buffer, System.Threading.CancellationToken cancellationToken)",
+                    "method public System.Threading.Tasks.ValueTask`1[System.Int32] ReadAsync(System.Memory`1[System.Byte] buffer, System.Threading.CancellationToken cancellationToken)",
+                    "method public System.Void Flush()",
+                    "method public System.Void SetLength(System.Int64 value)",
+                    "method public System.Void Write(System.Byte[] buffer, System.Int32 offset, System.Int32 count)",
+                    "method public System.Void Write(System.ReadOnlySpan`1[System.Byte] buffer)",
+                    "method public System.Void WriteByte(System.Byte value)",
+                    "method public System.Void set_Position(System.Int64 value)"
+                });
+        }
+#endif
+
         [Fact]
         public void internal_types_remain_accessible_to_tests()
         {
@@ -172,13 +250,18 @@ namespace BlastTests
             BlastDecoder.MAX_WIN.ShouldBe(4096);
         }
 
-        private static void AssertPublicSurface(Type type, Type expectedBaseType, string[] expectedMembers)
+        private static void AssertPublicSurface(
+            Type type,
+            Type expectedBaseType,
+            string[] expectedMembers,
+            bool expectedSealed = false,
+            bool expectedAbstract = false)
         {
             type.Namespace.ShouldBe("Blast");
             type.IsPublic.ShouldBeTrue();
             type.IsClass.ShouldBeTrue();
-            type.IsSealed.ShouldBeFalse();
-            type.IsAbstract.ShouldBeFalse();
+            type.IsSealed.ShouldBe(expectedSealed);
+            type.IsAbstract.ShouldBe(expectedAbstract);
             type.BaseType.ShouldBe(expectedBaseType);
             type.GetInterfaces().Except(expectedBaseType.GetInterfaces()).ShouldBeEmpty();
             type.GetNestedTypes(BindingFlags.Public | BindingFlags.NonPublic)
@@ -236,7 +319,7 @@ namespace BlastTests
 
                 string visibility = FormatVisibility(method.IsPublic, method.IsFamily, method.IsFamilyOrAssembly);
                 string modifier = method.IsStatic ? "static " : string.Empty;
-                signatures.Add($"method {visibility} {modifier}{method.ReturnType.FullName} {method.Name}({FormatParameters(method.GetParameters())})");
+                signatures.Add($"method {visibility} {modifier}{FormatTypeName(method.ReturnType)} {method.Name}({FormatParameters(method.GetParameters())})");
             }
 
             return signatures.OrderBy(s => s, StringComparer.Ordinal).ToArray();
@@ -254,7 +337,29 @@ namespace BlastTests
             isFamily ? "protected" :
             throw new InvalidOperationException("Unexpected member visibility.");
 
+        private static string FormatTypeName(Type type)
+        {
+            if (type.IsByRef)
+            {
+                return FormatTypeName(type.GetElementType()!) + "&";
+            }
+
+            if (type.IsArray)
+            {
+                return FormatTypeName(type.GetElementType()!) + "[]";
+            }
+
+            if (type.IsGenericType)
+            {
+                string genericDef = type.GetGenericTypeDefinition().FullName!;
+                string args = string.Join(", ", type.GetGenericArguments().Select(FormatTypeName));
+                return $"{genericDef}[{args}]";
+            }
+
+            return type.FullName!;
+        }
+
         private static string FormatParameters(ParameterInfo[] parameters) =>
-            string.Join(", ", parameters.Select(p => $"{p.ParameterType.FullName} {p.Name}"));
+            string.Join(", ", parameters.Select(p => $"{FormatTypeName(p.ParameterType)} {p.Name}"));
     }
 }

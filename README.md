@@ -31,21 +31,91 @@ new BlastDecoder(input, output).Decompress();
 
 The `Blast` package multi-targets `netstandard2.0` and `net10.0`:
 
-- **`net10.0`**: .NET 10 and later (no external dependencies)
-- **`netstandard2.0`**: .NET Framework 4.6.1+, .NET Core 2.0+, and other .NET Standard 2.0-compatible runtimes (depends on `System.Memory`)
-
-Both targets expose the same compatible `BlastDecoder` / `BlastException` public API.
+- **`net10.0`**: .NET 10 and later (no external dependencies) — includes the compatible
+  `BlastDecoder` / `BlastException` API plus asynchronous decoding, `BlastDecompressionStream`,
+  `BlastCodec`, and `BlastDecompressOptions`
+- **`netstandard2.0`**: .NET Framework 4.6.1+, .NET Core 2.0+, and other .NET Standard 2.0-compatible
+  runtimes (depends on `System.Memory`) — exposes the compatible `BlastDecoder` / `BlastException` API
 
 ## API
 
-The `Blast` namespace exposes two public types for stream-to-stream decompression:
+### Compatible stream-to-stream decoder (`netstandard2.0` and `net10.0`)
 
 - `BlastDecoder(Stream inputStream, Stream outputStream)` with `Decompress()` (and `MAX_WIN = 4096`)
 - `BlastException`, thrown on malformed data or truncated input, with public message constants for each error condition
 
+### Asynchronous stream-to-stream decoder (`net10.0`)
+
+```csharp
+using Blast;
+
+var options = new BlastDecompressOptions
+{
+    AllowConcatenatedStreams = true,
+    AllowMissingEndMarker = true
+};
+
+await new BlastDecoder(sourceStream, destinationStream, options)
+    .DecompressAsync(cancellationToken);
+```
+
+### Readable decompressing stream (`net10.0`)
+
+`BlastDecompressionStream` pulls compressed bytes on demand and supports both synchronous
+and `ValueTask`-based asynchronous reads:
+
+```csharp
+using Blast;
+
+// Synchronous
+using (var decompressor = new BlastDecompressionStream(sourceStream, leaveOpen: true))
+{
+    decompressor.CopyTo(destinationStream);
+}
+
+// Asynchronous
+await using (var decompressor = new BlastDecompressionStream(sourceStream, leaveOpen: true))
+{
+    byte[] buffer = new byte[16384];
+    int bytesRead;
+    while ((bytesRead = await decompressor.ReadAsync(buffer.AsMemory(), cancellationToken)) > 0)
+    {
+        await destinationStream.WriteAsync(buffer.AsMemory(0, bytesRead), cancellationToken);
+    }
+}
+```
+
+### In-memory span helpers (`net10.0`)
+
+`BlastCodec` operates directly on spans for compressed data already held in memory:
+
+```csharp
+using System.Buffers;
+using Blast;
+
+// Allocate and return the decompressed byte array
+byte[] decompressed = BlastCodec.Decompress(compressedSpan);
+
+// Zero-allocation decode into a caller-supplied buffer.
+// Returns false only when destination is too small; throws BlastException on invalid data.
+if (BlastCodec.TryDecompress(compressedSpan, destinationSpan, out int bytesWritten))
+{
+    ReadOnlySpan<byte> payload = destinationSpan[..bytesWritten];
+}
+
+// Exception-free OperationStatus overload
+OperationStatus status = BlastCodec.Decompress(
+    compressedSpan,
+    destinationSpan,
+    out int bytesConsumed,
+    out int written);
+```
+
+All throwing APIs report malformed compressed data via `BlastException`.
+
 ## Variations from `blast.c`
 
-Some legacy formats store multiple compressed streams back to back, each terminated by an end-of-stream marker. Whereas `blast.c` stops after the first stream, `BlastDecoder` checks for remaining input and continues decompressing concatenated streams until the input is exhausted. Streams that end cleanly on a byte boundary without an explicit end-of-stream marker are also accepted.
+Some legacy formats store multiple compressed streams back to back, each terminated by an end-of-stream marker. Whereas `blast.c` stops after the first stream, `BlastDecoder` checks for remaining input and continues decompressing concatenated streams until the input is exhausted. Streams that end cleanly on a byte boundary without an explicit end-of-stream marker are also accepted. On `net10.0`, both behaviours can be configured via `BlastDecompressOptions`.
 
 ## Compression format
 
@@ -62,4 +132,4 @@ just bench        # full baseline configuration
 just bench-quick  # short job for rapid comparisons
 ```
 
-Both recipes forward optional BenchmarkDotNet arguments (for example `just bench --filter '*datasus*'`). Baseline measurements and methodology are recorded in [docs/benchmarks/baseline.md](docs/benchmarks/baseline.md), and resumable core measurements in [docs/benchmarks/issue-25.md](docs/benchmarks/issue-25.md).
+Both recipes forward optional BenchmarkDotNet arguments (for example `just bench --filter '*datasus*'`). Baseline measurements and methodology are recorded in [docs/benchmarks/baseline.md](docs/benchmarks/baseline.md), resumable core measurements in [docs/benchmarks/issue-25.md](docs/benchmarks/issue-25.md), and modern API measurements in [docs/benchmarks/issue-26.md](docs/benchmarks/issue-26.md).
