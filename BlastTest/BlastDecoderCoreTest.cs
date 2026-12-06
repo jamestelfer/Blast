@@ -435,6 +435,42 @@ namespace BlastTests
         {
             // Fixed seed, bounded run time: mutate every corpus stream with bit flips, byte mutations,
             // truncations, and random garbage, exercising full-size and 1-byte chunked buffers.
+            var inputs = GenerateDeterministicFuzzInputs();
+
+            byte[] fullScratch = new byte[16384];
+            byte[] oneByteScratch = new byte[1];
+
+            for (int i = 0; i < inputs.Count; i++)
+            {
+                var (label, data) = inputs[i];
+
+                // 1. Direct core with full-size buffers.
+                AssertCoreFuzzSafe(label, data, fullScratch, inputChunkSize: Math.Max(data.Length, 1), maxTotalOutput: 262144);
+
+                // 2. Direct core with 1-byte input and 1-byte output chunks (capped to keep run time bounded).
+                byte[] smallSlice = data.Length <= 256 ? data : data.AsSpan(0, 256).ToArray();
+                AssertCoreFuzzSafe(label + ":1x1", smallSlice, oneByteScratch, inputChunkSize: 1, maxTotalOutput: 8192);
+
+                // 3. BlastDecoder.Decompress(): must either succeed or throw only BlastException.
+                using var input = new MemoryStream(data, writable: false);
+                using var output = new BoundedNullStream(262144);
+                try
+                {
+                    new BlastDecoder(input, output).Decompress();
+                }
+                catch (BlastException)
+                {
+                    // Expected for malformed streams.
+                }
+                catch (OutputLimitReachedException)
+                {
+                    // Valid expansion exceeded fuzz output cap; still proves no unexpected core failure.
+                }
+            }
+        }
+
+        internal static List<(string Label, byte[] Data)> GenerateDeterministicFuzzInputs()
+        {
             const int seed = 0x25F02219;
             var rng = new Random(seed);
             var inputs = new List<(string Label, byte[] Data)>();
@@ -499,36 +535,7 @@ namespace BlastTests
                 inputs.Add(($"garbage:{g}", buf));
             }
 
-            byte[] fullScratch = new byte[16384];
-            byte[] oneByteScratch = new byte[1];
-
-            for (int i = 0; i < inputs.Count; i++)
-            {
-                var (label, data) = inputs[i];
-
-                // 1. Direct core with full-size buffers.
-                AssertCoreFuzzSafe(label, data, fullScratch, inputChunkSize: Math.Max(data.Length, 1), maxTotalOutput: 262144);
-
-                // 2. Direct core with 1-byte input and 1-byte output chunks (capped to keep run time bounded).
-                byte[] smallSlice = data.Length <= 256 ? data : data.AsSpan(0, 256).ToArray();
-                AssertCoreFuzzSafe(label + ":1x1", smallSlice, oneByteScratch, inputChunkSize: 1, maxTotalOutput: 8192);
-
-                // 3. BlastDecoder.Decompress(): must either succeed or throw only BlastException.
-                using var input = new MemoryStream(data, writable: false);
-                using var output = new BoundedNullStream(262144);
-                try
-                {
-                    new BlastDecoder(input, output).Decompress();
-                }
-                catch (BlastException)
-                {
-                    // Expected for malformed streams.
-                }
-                catch (OutputLimitReachedException)
-                {
-                    // Valid expansion exceeded fuzz output cap; still proves no unexpected core failure.
-                }
-            }
+            return inputs;
         }
 
         private static void AssertCoreFuzzSafe(
@@ -918,7 +925,7 @@ namespace BlastTests
             }
         }
 
-        private static string StripCommentsAndStrings(string source)
+        internal static string StripCommentsAndStrings(string source)
         {
             var sb = new StringBuilder(source.Length);
             int i = 0;
@@ -989,7 +996,7 @@ namespace BlastTests
             return Path.Combine(GetRepositoryRoot(), "BlastTest", "test-data");
         }
 
-        private static string GetRepositoryRoot()
+        internal static string GetRepositoryRoot()
         {
             var assemblyDir = Path.GetDirectoryName(Assembly.GetExecutingAssembly().Location)
                 ?? throw new InvalidOperationException("Unable to determine test assembly location.");

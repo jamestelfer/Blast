@@ -97,13 +97,14 @@ using Blast;
 byte[] decompressed = BlastCodec.Decompress(compressedSpan);
 
 // Zero-allocation decode into a caller-supplied buffer.
-// Returns false only when destination is too small; throws BlastException on invalid data.
+// Never throws: returns false with bytesWritten = 0 when destination is too small,
+// when the input is invalid or truncated, or when options are invalid.
 if (BlastCodec.TryDecompress(compressedSpan, destinationSpan, out int bytesWritten))
 {
     ReadOnlySpan<byte> payload = destinationSpan[..bytesWritten];
 }
 
-// Exception-free OperationStatus overload
+// Exception-free OperationStatus overload (distinguishes DestinationTooSmall from InvalidData)
 OperationStatus status = BlastCodec.Decompress(
     compressedSpan,
     destinationSpan,
@@ -111,7 +112,10 @@ OperationStatus status = BlastCodec.Decompress(
     out int written);
 ```
 
-All throwing APIs report malformed compressed data via `BlastException`.
+All throwing APIs (`BlastDecoder`, `BlastDecompressionStream`, and
+`BlastCodec.Decompress(ReadOnlySpan<byte>)`) report malformed compressed data via
+`BlastException`. `BlastCodec.TryDecompress` and the `OperationStatus`-returning
+`BlastCodec.Decompress` overload never throw.
 
 ## Variations from `blast.c`
 

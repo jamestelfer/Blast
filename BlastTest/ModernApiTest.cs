@@ -10,6 +10,7 @@ using System.IO;
 using System.Linq;
 using System.Reflection;
 using System.Text;
+using System.Text.RegularExpressions;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using System.Threading;
@@ -44,6 +45,11 @@ namespace BlastTests
         public static IEnumerable<object[]> CorpusCases() =>
             Manifest.Value.Entries.Select(entry => new object[] { entry.Id });
 
+        public static IEnumerable<object[]> CorpusErrorCases() =>
+            Manifest.Value.Entries
+                .Where(entry => entry.ExpectedError is not null)
+                .Select(entry => new object[] { entry.Id });
+
         [Theory]
         [MemberData(nameof(CorpusCases))]
         public void blast_codec_decompress_array_matches_corpus(string caseId) =>
@@ -58,8 +64,9 @@ namespace BlastTests
             if (expectedError is not null)
             {
                 byte[] dest = new byte[65536];
-                Should.Throw<BlastException>(() => BlastCodec.TryDecompress(compressed, dest, out _))
-                    .Message.ShouldBe(expectedError);
+                BlastCodec.TryDecompress(compressed, dest, out int errorWritten)
+                    .ShouldBeFalse($"TryDecompress should return false for error case '{caseId}'");
+                errorWritten.ShouldBe(0);
                 return;
             }
 
@@ -76,6 +83,32 @@ namespace BlastTests
                     .ShouldBeFalse($"TryDecompress should return false when destination is 1 byte short for '{caseId}'");
                 smallWritten.ShouldBe(0);
             }
+        }
+
+        [Theory]
+        [MemberData(nameof(CorpusErrorCases))]
+        public void blast_codec_non_throwing_apis_report_manifest_errors_without_throwing(string caseId)
+        {
+            var (compressed, _, expectedError) = LoadCase(caseId);
+            expectedError.ShouldNotBeNull();
+
+            byte[] largeDest = new byte[65536];
+            int tryWritten = -1;
+            BlastCodec.TryDecompress(compressed, largeDest, out tryWritten)
+                .ShouldBeFalse($"TryDecompress must return false for error case '{caseId}'");
+            tryWritten.ShouldBe(0);
+
+            int tryEmptyWritten = -1;
+            BlastCodec.TryDecompress(compressed, Span<byte>.Empty, out tryEmptyWritten)
+                .ShouldBeFalse($"TryDecompress must return false on empty destination for error case '{caseId}'");
+            tryEmptyWritten.ShouldBe(0);
+
+            BlastCodec.Decompress(compressed, largeDest, out int consumed, out int opWritten)
+                .ShouldBe(OperationStatus.InvalidData, $"OperationStatus overload must return InvalidData for error case '{caseId}'");
+            consumed.ShouldBeGreaterThanOrEqualTo(0);
+            consumed.ShouldBeLessThanOrEqualTo(compressed.Length);
+            opWritten.ShouldBeGreaterThanOrEqualTo(0);
+            opWritten.ShouldBeLessThanOrEqualTo(largeDest.Length);
         }
 
         [Theory]
@@ -367,8 +400,8 @@ namespace BlastTests
             var strictOptions = new BlastDecompressOptions { AllowMissingEndMarker = false };
             Should.Throw<BlastException>(() => BlastCodec.Decompress(streamB, strictOptions))
                 .Message.ShouldBe(BlastException.OutOfInputMessage);
-            Should.Throw<BlastException>(() => BlastCodec.TryDecompress(streamB, dest, out _, strictOptions))
-                .Message.ShouldBe(BlastException.OutOfInputMessage);
+            BlastCodec.TryDecompress(streamB, dest, out int strictTryWritten, strictOptions).ShouldBeFalse();
+            strictTryWritten.ShouldBe(0);
             BlastCodec.Decompress(streamB, dest, out _, out _, strictOptions)
                 .ShouldBe(OperationStatus.InvalidData);
 
@@ -572,12 +605,69 @@ namespace BlastTests
         }
 
         [Fact]
-        public void blast_codec_try_decompress_distinguishes_too_small_from_invalid_data()
+        public void non_throwing_api_call_path_sources_contain_no_exception_keywords()
         {
-            // Invalid data must throw BlastException even when destination is empty.
-            byte[] badHeader = { 0x02, 0x04 };
-            Should.Throw<BlastException>(() => BlastCodec.TryDecompress(badHeader, Span<byte>.Empty, out _))
-                .Message.ShouldBe(BlastException.LiteralFlagMessage);
+            string repoRoot = BlastDecoderCoreTest.GetRepositoryRoot();
+
+            // Every library source file reachable from BlastCodec.TryDecompress and the
+            // OperationStatus BlastCodec.Decompress overload must contain no throw/try/catch/finally.
+            var nonThrowingFiles = new List<string>
+            {
+                Path.Combine(repoRoot, "Blast", "Modern", "BlastCodec.NonThrowing.cs"),
+                Path.Combine(repoRoot, "Blast", "Modern", "BlastDecompressOptions.cs"),
+            };
+
+            string coreDir = Path.Combine(repoRoot, "Blast", "Core");
+            Directory.Exists(coreDir).ShouldBeTrue($"Core source directory '{coreDir}' must exist");
+            nonThrowingFiles.AddRange(Directory.GetFiles(coreDir, "*.cs", SearchOption.AllDirectories));
+
+            var forbidden = new Regex(@"(throw|try|catch|finally)", RegexOptions.Compiled);
+
+            foreach (string file in nonThrowingFiles)
+            {
+                File.Exists(file).ShouldBeTrue($"Non-throwing source file '{file}' must exist");
+                string source = File.ReadAllText(file);
+                string stripped = BlastDecoderCoreTest.StripCommentsAndStrings(source);
+                var match = forbidden.Match(stripped);
+                match.Success.ShouldBeFalse(
+                    $"Non-throwing source file '{Path.GetRelativePath(repoRoot, file)}' must not contain '{match.Value}'");
+            }
+        }
+
+        [Fact]
+        public void blast_codec_try_decompress_never_throws_and_zeroes_bytes_written_on_failure()
+        {
+            // Invalid literal flag: returns false with bytesWritten = 0 (both non-empty and empty destination).
+            byte[] badLiteral = { 0x02, 0x04 };
+            byte[] dest = new byte[64];
+            BlastCodec.TryDecompress(badLiteral, dest, out int written).ShouldBeFalse();
+            written.ShouldBe(0);
+            BlastCodec.TryDecompress(badLiteral, Span<byte>.Empty, out written).ShouldBeFalse();
+            written.ShouldBe(0);
+
+            // Invalid dictionary size: returns false with bytesWritten = 0.
+            byte[] badDict = { 0x00, 0x07 };
+            BlastCodec.TryDecompress(badDict, dest, out written).ShouldBeFalse();
+            written.ShouldBe(0);
+
+            // Distance too far back: returns false with bytesWritten = 0.
+            byte[] badDistance = { 0x00, 0x06, 0x07, 0x00, 0x00 };
+            BlastCodec.TryDecompress(badDistance, dest, out written).ShouldBeFalse();
+            written.ShouldBe(0);
+
+            // Truncated input (empty, 1-byte header, mid-token): returns false with bytesWritten = 0.
+            BlastCodec.TryDecompress(ReadOnlySpan<byte>.Empty, dest, out written).ShouldBeFalse();
+            written.ShouldBe(0);
+            BlastCodec.TryDecompress(new byte[] { 0x00 }, dest, out written).ShouldBeFalse();
+            written.ShouldBe(0);
+            BlastCodec.TryDecompress(new byte[] { 0x00, 0x04, 0x82, 0x08, 0x1d }, dest, out written).ShouldBeFalse();
+            written.ShouldBe(0);
+
+            // OperationStatus overload distinguishes invalid data from short destination without throwing.
+            BlastCodec.Decompress(badLiteral, dest, out _, out _).ShouldBe(OperationStatus.InvalidData);
+            BlastCodec.Decompress(badDict, dest, out _, out _).ShouldBe(OperationStatus.InvalidData);
+            BlastCodec.Decompress(badDistance, dest, out _, out _).ShouldBe(OperationStatus.InvalidData);
+            BlastCodec.Decompress(ReadOnlySpan<byte>.Empty, dest, out _, out _).ShouldBe(OperationStatus.InvalidData);
 
             // Empty compressed output succeeds into an empty destination span.
             byte[] emptyStream = { 0x00, 0x04, 0x01, 0xff };
@@ -588,6 +678,130 @@ namespace BlastTests
             byte[] oneByte = { 0x00, 0x04, 0x82, 0x00 };
             BlastCodec.TryDecompress(oneByte, Span<byte>.Empty, out int smallWritten).ShouldBeFalse();
             smallWritten.ShouldBe(0);
+            BlastCodec.Decompress(oneByte, Span<byte>.Empty, out int consumed, out smallWritten)
+                .ShouldBe(OperationStatus.DestinationTooSmall);
+            consumed.ShouldBeGreaterThanOrEqualTo(0);
+            smallWritten.ShouldBe(0);
+        }
+
+        [Fact]
+        public void blast_decompress_options_validation_accepts_null_and_valid_combinations()
+        {
+            byte[] valid = { 0x00, 0x04, 0x82, 0x24, 0x25, 0x8f, 0x80, 0x7f };
+            byte[] expected = Encoding.ASCII.GetBytes("AIAIAIAIAIAIA");
+            byte[] dest = new byte[expected.Length];
+
+            // Null options map to Default across both non-throwing and throwing validators.
+            BlastDecompressOptions.TryValidate(null, out BlastDecompressOptions effectiveFromNull).ShouldBeTrue();
+            effectiveFromNull.ShouldBeSameAs(BlastDecompressOptions.Default);
+            BlastDecompressOptions.ValidateOrDefault(null).ShouldBeSameAs(BlastDecompressOptions.Default);
+
+            BlastCodec.TryDecompress(valid, dest, out int written, options: null).ShouldBeTrue();
+            written.ShouldBe(expected.Length);
+            dest.ShouldBe(expected);
+
+            BlastCodec.Decompress(valid, dest, out int consumed, out written, options: null)
+                .ShouldBe(OperationStatus.Done);
+            consumed.ShouldBe(valid.Length);
+            written.ShouldBe(expected.Length);
+
+            // Every valid boolean combination validates cleanly without throwing.
+            foreach (bool allowConcat in new[] { false, true })
+            {
+                foreach (bool allowMissing in new[] { false, true })
+                {
+                    var opts = new BlastDecompressOptions
+                    {
+                        AllowConcatenatedStreams = allowConcat,
+                        AllowMissingEndMarker = allowMissing
+                    };
+
+                    opts.TryValidate().ShouldBeTrue();
+                    BlastDecompressOptions.TryValidate(opts, out BlastDecompressOptions resolved).ShouldBeTrue();
+                    resolved.ShouldBeSameAs(opts);
+                    BlastDecompressOptions.ValidateOrDefault(opts).ShouldBeSameAs(opts);
+
+                    BlastCodec.TryDecompress(valid, dest, out written, opts).ShouldBeTrue();
+                    written.ShouldBe(expected.Length);
+
+                    BlastCodec.Decompress(valid, dest, out consumed, out written, opts)
+                        .ShouldBe(OperationStatus.Done);
+                    consumed.ShouldBe(valid.Length);
+                    written.ShouldBe(expected.Length);
+                }
+            }
+        }
+
+        [Fact]
+        public void blast_codec_non_throwing_apis_never_throw_on_deterministic_fuzzed_inputs()
+        {
+            // Uses the same deterministic fuzz corpus as BlastDecoderCoreTest across multiple
+            // destination sizes (empty, 1 byte, 64 bytes, 16 KB) and option combinations.
+            var inputs = BlastDecoderCoreTest.GenerateDeterministicFuzzInputs();
+            inputs.Count.ShouldBeGreaterThan(500);
+
+            byte[][] destinationBuffers =
+            [
+                Array.Empty<byte>(),
+                new byte[1],
+                new byte[64],
+                new byte[16384]
+            ];
+
+            BlastDecompressOptions?[] optionVariants =
+            [
+                null,
+                BlastDecompressOptions.Default,
+                new BlastDecompressOptions { AllowConcatenatedStreams = false, AllowMissingEndMarker = false }
+            ];
+
+            for (int i = 0; i < inputs.Count; i++)
+            {
+                var (label, data) = inputs[i];
+                BlastDecompressOptions? options = optionVariants[i % optionVariants.Length];
+
+                for (int b = 0; b < destinationBuffers.Length; b++)
+                {
+                    byte[] dest = destinationBuffers[b];
+
+                    bool ok = BlastCodec.TryDecompress(data, dest, out int tryWritten, options);
+                    if (ok)
+                    {
+                        tryWritten.ShouldBeGreaterThanOrEqualTo(0, $"Negative bytesWritten on '{label}'");
+                        tryWritten.ShouldBeLessThanOrEqualTo(dest.Length, $"bytesWritten exceeded destination on '{label}'");
+                    }
+                    else
+                    {
+                        tryWritten.ShouldBe(0, $"Failed TryDecompress must zero bytesWritten on '{label}'");
+                    }
+
+                    OperationStatus status = BlastCodec.Decompress(
+                        data,
+                        dest,
+                        out int consumed,
+                        out int opWritten,
+                        options);
+
+                    (status is OperationStatus.Done
+                        or OperationStatus.DestinationTooSmall
+                        or OperationStatus.InvalidData)
+                        .ShouldBeTrue($"Unexpected OperationStatus {status} on '{label}'");
+                    consumed.ShouldBeGreaterThanOrEqualTo(0, $"Negative bytesConsumed on '{label}'");
+                    consumed.ShouldBeLessThanOrEqualTo(data.Length, $"bytesConsumed exceeded source on '{label}'");
+                    opWritten.ShouldBeGreaterThanOrEqualTo(0, $"Negative bytesWritten on '{label}'");
+                    opWritten.ShouldBeLessThanOrEqualTo(dest.Length, $"bytesWritten exceeded destination on '{label}'");
+
+                    if (status == OperationStatus.Done)
+                    {
+                        ok.ShouldBeTrue($"TryDecompress and OperationStatus disagreed on Done for '{label}'");
+                        tryWritten.ShouldBe(opWritten, $"bytesWritten mismatch on '{label}'");
+                    }
+                    else
+                    {
+                        ok.ShouldBeFalse($"TryDecompress must return false when OperationStatus is {status} on '{label}'");
+                    }
+                }
+            }
         }
 
         [Fact]

@@ -8,7 +8,7 @@ namespace Blast
     /// <summary>
     /// Options controlling PKWare DCL implode decompression behaviour.
     /// </summary>
-    public sealed class BlastDecompressOptions
+    public sealed partial class BlastDecompressOptions
     {
         /// <summary>
         /// Gets a shared instance configured with the default decompression options.
@@ -27,5 +27,39 @@ namespace Blast
         /// Defaults to <c>true</c>.
         /// </summary>
         public bool AllowMissingEndMarker { get; init; } = true;
+
+        /// <summary>
+        /// Validates the options without throwing. A <see langword="null"/> reference represents
+        /// <see cref="Default"/> and is always valid.
+        /// </summary>
+        internal static bool TryValidate(BlastDecompressOptions? options, out BlastDecompressOptions effective)
+        {
+            if (options is null)
+            {
+                effective = Default;
+                return true;
+            }
+
+            if (!options.TryValidate())
+            {
+                effective = Default;
+                return false;
+            }
+
+            effective = options;
+            return true;
+        }
+
+        /// <summary>
+        /// Returns <see langword="true"/> when all option values on this instance are valid;
+        /// never throws.
+        /// </summary>
+        internal bool TryValidate()
+        {
+            // All currently defined options are booleans and therefore valid; future option
+            // properties (such as BlastInputFormat) add their non-throwing checks here so
+            // ValidateOrDefault and TryValidate stay in lockstep.
+            return true;
+        }
     }
 }

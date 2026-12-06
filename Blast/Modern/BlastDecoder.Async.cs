@@ -24,7 +24,7 @@ namespace Blast
             ArgumentNullException.ThrowIfNull(inputStream);
             ArgumentNullException.ThrowIfNull(outputStream);
 
-            BlastDecompressOptions effective = options ?? BlastDecompressOptions.Default;
+            BlastDecompressOptions effective = BlastDecompressOptions.ValidateOrDefault(options);
             _inputStream = inputStream;
             _outputStream = outputStream;
             _allowConcatenatedStreams = effective.AllowConcatenatedStreams;

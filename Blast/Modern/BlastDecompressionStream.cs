@@ -55,7 +55,7 @@ namespace Blast
                 throw new ArgumentException("The base stream is not readable.", nameof(stream));
             }
 
-            BlastDecompressOptions effective = options ?? BlastDecompressOptions.Default;
+            BlastDecompressOptions effective = BlastDecompressOptions.ValidateOrDefault(options);
 
             byte[] inputBuffer = ArrayPool<byte>.Shared.Rent(InputBufferSize);
             byte[] windowBuffer;

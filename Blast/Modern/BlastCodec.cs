@@ -12,7 +12,7 @@ namespace Blast
     /// <summary>
     /// Static helpers for decompressing PKWare DCL implode data already held in memory.
     /// </summary>
-    public static class BlastCodec
+    public static partial class BlastCodec
     {
         private const int MinInitialCapacity = 256;
         private const int MaxInitialCapacity = 1024 * 1024;
@@ -24,7 +24,7 @@ namespace Blast
             ReadOnlySpan<byte> source,
             BlastDecompressOptions? options = null)
         {
-            BlastDecompressOptions effective = options ?? BlastDecompressOptions.Default;
+            BlastDecompressOptions effective = BlastDecompressOptions.ValidateOrDefault(options);
 
             int initialCapacity = ComputeInitialCapacity(source.Length);
             byte[] buffer = ArrayPool<byte>.Shared.Rent(initialCapacity);
@@ -89,96 +89,6 @@ namespace Blast
             {
                 core.Dispose();
                 ArrayPool<byte>.Shared.Return(buffer, clearArray: false);
-            }
-        }
-
-        /// <summary>
-        /// Attempts to decompress <paramref name="source"/> into <paramref name="destination"/>.
-        /// Returns <c>false</c> solely when <paramref name="destination"/> is too small; throws
-        /// <see cref="BlastException"/> on invalid compressed data.
-        /// </summary>
-        public static bool TryDecompress(
-            ReadOnlySpan<byte> source,
-            Span<byte> destination,
-            out int bytesWritten,
-            BlastDecompressOptions? options = null)
-        {
-            BlastDecompressOptions effective = options ?? BlastDecompressOptions.Default;
-
-            BlastDecoderCore core = BlastDecoderCore.Create(
-                window: null,
-                multiStream: effective.AllowConcatenatedStreams,
-                allowMissingEndMarker: effective.AllowMissingEndMarker);
-
-            try
-            {
-                DecodeStatus status = core.Decode(
-                    source,
-                    destination,
-                    out _,
-                    out int written,
-                    isFinalBlock: true);
-
-                switch (status)
-                {
-                    case DecodeStatus.Done:
-                        bytesWritten = written;
-                        return true;
-
-                    case DecodeStatus.OutputFull:
-                        bytesWritten = 0;
-                        return false;
-
-                    case DecodeStatus.InvalidData:
-                    case DecodeStatus.NeedMoreInput:
-                    default:
-                        bytesWritten = 0;
-                        throw BlastDecoder.CreateException(core.ErrorReason);
-                }
-            }
-            finally
-            {
-                core.Dispose();
-            }
-        }
-
-        /// <summary>
-        /// Low-level, exception-free span decompression returning an <see cref="OperationStatus"/>.
-        /// </summary>
-        public static OperationStatus Decompress(
-            ReadOnlySpan<byte> source,
-            Span<byte> destination,
-            out int bytesConsumed,
-            out int bytesWritten,
-            BlastDecompressOptions? options = null)
-        {
-            BlastDecompressOptions effective = options ?? BlastDecompressOptions.Default;
-
-            BlastDecoderCore core = BlastDecoderCore.Create(
-                window: null,
-                multiStream: effective.AllowConcatenatedStreams,
-                allowMissingEndMarker: effective.AllowMissingEndMarker);
-
-            try
-            {
-                DecodeStatus status = core.Decode(
-                    source,
-                    destination,
-                    out bytesConsumed,
-                    out bytesWritten,
-                    isFinalBlock: true);
-
-                return status switch
-                {
-                    DecodeStatus.Done => OperationStatus.Done,
-                    DecodeStatus.OutputFull => OperationStatus.DestinationTooSmall,
-                    DecodeStatus.NeedMoreInput => OperationStatus.NeedMoreData,
-                    _ => OperationStatus.InvalidData
-                };
-            }
-            finally
-            {
-                core.Dispose();
             }
         }
 
