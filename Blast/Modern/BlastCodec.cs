@@ -107,13 +107,14 @@ namespace Blast
         /// <summary>
         /// Compresses <paramref name="source"/> into a complete PKWare DCL implode stream and
         /// returns a newly allocated byte array.
+        /// Throws <see cref="ArgumentOutOfRangeException"/> if <paramref name="options"/>
+        /// specifies an undefined <see cref="BlastLiteralMode"/> or <see cref="BlastDictionarySize"/>.
         /// </summary>
         public static byte[] Compress(
             ReadOnlySpan<byte> source,
             BlastCompressOptions? options = null)
         {
-            BlastCompressOptions effective = options ?? BlastCompressOptions.Default;
-            BlastCompressOptions.Validate(effective);
+            BlastCompressOptions effective = BlastCompressOptions.ValidateOrDefault(options);
 
             int initialCapacity = ComputeInitialCompressCapacity(source.Length);
             byte[] buffer = ArrayPool<byte>.Shared.Rent(initialCapacity);
@@ -161,73 +162,6 @@ namespace Blast
             {
                 core.Dispose();
                 ArrayPool<byte>.Shared.Return(buffer, clearArray: false);
-            }
-        }
-
-        /// <summary>
-        /// Attempts to compress <paramref name="source"/> into <paramref name="destination"/>.
-        /// Returns <c>false</c> if <paramref name="destination"/> is too small.
-        /// </summary>
-        public static bool TryCompress(
-            ReadOnlySpan<byte> source,
-            Span<byte> destination,
-            out int bytesWritten,
-            BlastCompressOptions? options = null)
-        {
-            BlastCompressOptions effective = options ?? BlastCompressOptions.Default;
-            BlastCompressOptions.Validate(effective);
-
-            BlastEncoderCore core = BlastEncoderCore.Create(effective.LiteralMode, effective.DictionarySize);
-            try
-            {
-                OperationStatus status = core.Encode(
-                    source,
-                    destination,
-                    out _,
-                    out int written,
-                    isFinalBlock: true);
-
-                if (status == OperationStatus.Done)
-                {
-                    bytesWritten = written;
-                    return true;
-                }
-
-                bytesWritten = 0;
-                return false;
-            }
-            finally
-            {
-                core.Dispose();
-            }
-        }
-
-        /// <summary>
-        /// Low-level, exception-free span compression returning an <see cref="OperationStatus"/>.
-        /// </summary>
-        public static OperationStatus Compress(
-            ReadOnlySpan<byte> source,
-            Span<byte> destination,
-            out int bytesConsumed,
-            out int bytesWritten,
-            BlastCompressOptions? options = null)
-        {
-            BlastCompressOptions effective = options ?? BlastCompressOptions.Default;
-            BlastCompressOptions.Validate(effective);
-
-            BlastEncoderCore core = BlastEncoderCore.Create(effective.LiteralMode, effective.DictionarySize);
-            try
-            {
-                return core.Encode(
-                    source,
-                    destination,
-                    out bytesConsumed,
-                    out bytesWritten,
-                    isFinalBlock: true);
-            }
-            finally
-            {
-                core.Dispose();
             }
         }
         private static int ComputeInitialCapacity(int sourceLength)

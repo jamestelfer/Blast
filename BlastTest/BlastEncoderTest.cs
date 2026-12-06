@@ -430,6 +430,188 @@ namespace BlastTests
         }
 
         [Fact]
+        public void codec_non_throwing_compress_handles_invalid_and_valid_options_without_throwing()
+        {
+            byte[] input = Encoding.ASCII.GetBytes("Hello, Blast compression!");
+            byte[] dest = new byte[128];
+
+            // Null options resolve to Default across both validators.
+            BlastCompressOptions.TryValidate(null, out BlastCompressOptions fromNull).ShouldBeTrue();
+            fromNull.ShouldBeSameAs(BlastCompressOptions.Default);
+            BlastCompressOptions.ValidateOrDefault(null).ShouldBeSameAs(BlastCompressOptions.Default);
+
+            // Every valid (LiteralMode, DictionarySize) combination validates cleanly.
+            foreach (var (mode, dictSize) in AllCombinations)
+            {
+                var valid = new BlastCompressOptions { LiteralMode = mode, DictionarySize = dictSize };
+                valid.TryValidate().ShouldBeTrue();
+                BlastCompressOptions.TryValidate(valid, out BlastCompressOptions resolved).ShouldBeTrue();
+                resolved.ShouldBeSameAs(valid);
+                BlastCompressOptions.ValidateOrDefault(valid).ShouldBeSameAs(valid);
+
+                BlastCodec.TryCompress(input, dest, out int written, valid).ShouldBeTrue();
+                written.ShouldBeGreaterThanOrEqualTo(4);
+
+                BlastCodec.Compress(input, dest, out int consumed, out int opWritten, valid)
+                    .ShouldBe(OperationStatus.Done);
+                consumed.ShouldBe(input.Length);
+                opWritten.ShouldBe(written);
+            }
+
+            // Invalid LiteralMode and DictionarySize combinations must never throw on TryCompress
+            // or the OperationStatus overload, and must zero output counts.
+            BlastCompressOptions[] invalidOptions =
+            {
+                new() { LiteralMode = (BlastLiteralMode)(-1) },
+                new() { LiteralMode = (BlastLiteralMode)2 },
+                new() { LiteralMode = (BlastLiteralMode)99 },
+                new() { LiteralMode = (BlastLiteralMode)int.MinValue },
+                new() { LiteralMode = (BlastLiteralMode)int.MaxValue },
+                new() { DictionarySize = (BlastDictionarySize)0 },
+                new() { DictionarySize = (BlastDictionarySize)3 },
+                new() { DictionarySize = (BlastDictionarySize)7 },
+                new() { DictionarySize = (BlastDictionarySize)(-4) },
+                new() { DictionarySize = (BlastDictionarySize)int.MaxValue },
+                new() { LiteralMode = (BlastLiteralMode)42, DictionarySize = (BlastDictionarySize)99 },
+            };
+
+            foreach (BlastCompressOptions invalid in invalidOptions)
+            {
+                invalid.TryValidate().ShouldBeFalse();
+                BlastCompressOptions.TryValidate(invalid, out _).ShouldBeFalse();
+                Should.Throw<ArgumentOutOfRangeException>(() => BlastCompressOptions.ValidateOrDefault(invalid));
+                Should.Throw<ArgumentOutOfRangeException>(() => BlastCodec.Compress(input, invalid));
+
+                using var backing = new MemoryStream();
+                Should.Throw<ArgumentOutOfRangeException>(() => new BlastCompressionStream(backing, invalid));
+
+                // Non-empty destination: TryCompress returns false with bytesWritten = 0.
+                int written = 999;
+                BlastCodec.TryCompress(input, dest, out written, invalid).ShouldBeFalse();
+                written.ShouldBe(0);
+
+                // Empty destination & empty input: still returns false with bytesWritten = 0.
+                written = 999;
+                BlastCodec.TryCompress(ReadOnlySpan<byte>.Empty, Span<byte>.Empty, out written, invalid).ShouldBeFalse();
+                written.ShouldBe(0);
+
+                // OperationStatus overload: returns InvalidData with zero counts even on empty destination.
+                int consumed = 999;
+                int opWritten = 999;
+                BlastCodec.Compress(input, dest, out consumed, out opWritten, invalid)
+                    .ShouldBe(OperationStatus.InvalidData);
+                consumed.ShouldBe(0);
+                opWritten.ShouldBe(0);
+
+                consumed = 999;
+                opWritten = 999;
+                BlastCodec.Compress(input, Span<byte>.Empty, out consumed, out opWritten, invalid)
+                    .ShouldBe(OperationStatus.InvalidData);
+                consumed.ShouldBe(0);
+                opWritten.ShouldBe(0);
+            }
+        }
+
+        [Fact]
+        public void codec_non_throwing_compress_fuzz_never_throws_on_random_inputs_and_invalid_options()
+        {
+            var rng = new Random(0x5E4C0DE);
+
+            byte[][] destinationBuffers =
+            {
+                Array.Empty<byte>(),
+                new byte[1],
+                new byte[2],
+                new byte[3],
+                new byte[4],
+                new byte[16],
+                new byte[256],
+                new byte[2048]
+            };
+
+            for (int iteration = 0; iteration < 300; iteration++)
+            {
+                int size = iteration switch
+                {
+                    < 20 => iteration,
+                    < 100 => rng.Next(0, 64),
+                    < 220 => rng.Next(64, 1024),
+                    _ => rng.Next(1024, 5000)
+                };
+
+                byte[] payload = GenerateFuzzPayload(rng, size, iteration % 4);
+                byte[] dest = destinationBuffers[rng.Next(destinationBuffers.Length)];
+
+                // Randomly pick null options, valid options, or arbitrary invalid enum values.
+                BlastCompressOptions? options;
+                bool expectValidOptions;
+                int optionKind = rng.Next(4);
+                switch (optionKind)
+                {
+                    case 0:
+                        options = null;
+                        expectValidOptions = true;
+                        break;
+
+                    case 1:
+                        var (mode, dictSize) = AllCombinations[rng.Next(AllCombinations.Length)];
+                        options = new BlastCompressOptions { LiteralMode = mode, DictionarySize = dictSize };
+                        expectValidOptions = true;
+                        break;
+
+                    case 2:
+                        int rawMode = rng.Next(-10, 20);
+                        int rawDict = rng.Next(-10, 20);
+                        options = new BlastCompressOptions
+                        {
+                            LiteralMode = (BlastLiteralMode)rawMode,
+                            DictionarySize = (BlastDictionarySize)rawDict
+                        };
+                        expectValidOptions = (rawMode == 0 || rawMode == 1) && (rawDict >= 4 && rawDict <= 6);
+                        break;
+
+                    default:
+                        int wildMode = unchecked((int)(uint)rng.Next() ^ (rng.Next(2) == 0 ? int.MinValue : 0));
+                        int wildDict = unchecked((int)(uint)rng.Next() ^ (rng.Next(2) == 0 ? int.MinValue : 0));
+                        options = new BlastCompressOptions
+                        {
+                            LiteralMode = (BlastLiteralMode)wildMode,
+                            DictionarySize = (BlastDictionarySize)wildDict
+                        };
+                        expectValidOptions = (wildMode == 0 || wildMode == 1) && (wildDict >= 4 && wildDict <= 6);
+                        break;
+                }
+
+                bool tryOk = BlastCodec.TryCompress(payload, dest, out int tryWritten, options);
+                OperationStatus opStatus = BlastCodec.Compress(payload, dest, out int consumed, out int opWritten, options);
+
+                if (!expectValidOptions)
+                {
+                    tryOk.ShouldBeFalse();
+                    tryWritten.ShouldBe(0);
+                    opStatus.ShouldBe(OperationStatus.InvalidData);
+                    consumed.ShouldBe(0);
+                    opWritten.ShouldBe(0);
+                }
+                else if (tryOk)
+                {
+                    opStatus.ShouldBe(OperationStatus.Done);
+                    consumed.ShouldBe(payload.Length);
+                    opWritten.ShouldBe(tryWritten);
+                    tryWritten.ShouldBeInRange(4, dest.Length);
+                    BlastCodec.Decompress(dest.AsSpan(0, tryWritten), StrictSingleStreamOptions).ShouldBe(payload);
+                }
+                else
+                {
+                    tryWritten.ShouldBe(0);
+                    opStatus.ShouldBe(OperationStatus.DestinationTooSmall);
+                    consumed.ShouldBeInRange(0, payload.Length);
+                    opWritten.ShouldBeInRange(0, dest.Length);
+                }
+            }
+        }
+
+        [Fact]
         public void compression_stream_validates_arguments_capabilities_and_disposal()
         {
             Should.Throw<ArgumentNullException>(() => new BlastCompressionStream(null!));
@@ -445,8 +627,6 @@ namespace BlastTests
             Should.Throw<ArgumentOutOfRangeException>(() => new BlastCompressionStream(backing, badDict));
             Should.Throw<ArgumentOutOfRangeException>(() => BlastCodec.Compress(ReadOnlySpan<byte>.Empty, badMode));
             Should.Throw<ArgumentOutOfRangeException>(() => BlastCodec.Compress(ReadOnlySpan<byte>.Empty, badDict));
-            Should.Throw<ArgumentOutOfRangeException>(() => BlastCodec.TryCompress(ReadOnlySpan<byte>.Empty, new byte[8], out _, badMode));
-            Should.Throw<ArgumentOutOfRangeException>(() => BlastCodec.Compress(ReadOnlySpan<byte>.Empty, new byte[8], out _, out _, badDict));
 
             using (var stream = new BlastCompressionStream(backing, leaveOpen: true))
             {

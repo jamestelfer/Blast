@@ -50,8 +50,7 @@ namespace Blast
                 throw new ArgumentException("The base stream is not writable.", nameof(stream));
             }
 
-            BlastCompressOptions effective = options ?? BlastCompressOptions.Default;
-            BlastCompressOptions.Validate(effective);
+            BlastCompressOptions effective = BlastCompressOptions.ValidateOrDefault(options);
 
             _stream = stream;
             _leaveOpen = leaveOpen;

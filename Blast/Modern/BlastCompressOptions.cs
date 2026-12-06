@@ -3,8 +3,6 @@
 
 #nullable enable
 
-using System;
-
 namespace Blast
 {
     /// <summary>
@@ -44,7 +42,7 @@ namespace Blast
     /// <summary>
     /// Configuration options for PKWare DCL implode compression APIs on <c>net10.0</c>.
     /// </summary>
-    public sealed class BlastCompressOptions
+    public sealed partial class BlastCompressOptions
     {
         /// <summary>
         /// Default options: binary literal mode with a 4,096-byte sliding dictionary.
@@ -63,26 +61,40 @@ namespace Blast
         /// </summary>
         public BlastDictionarySize DictionarySize { get; init; } = BlastDictionarySize.Size4096;
 
-        internal static void Validate(BlastCompressOptions options)
+        /// <summary>
+        /// Validates the options without throwing. A <see langword="null"/> reference represents
+        /// <see cref="Default"/> and is always valid.
+        /// </summary>
+        internal static bool TryValidate(BlastCompressOptions? options, out BlastCompressOptions effective)
         {
-            if (options.LiteralMode != BlastLiteralMode.Binary &&
-                options.LiteralMode != BlastLiteralMode.Ascii)
+            if (options is null)
             {
-                throw new ArgumentOutOfRangeException(
-                    nameof(options),
-                    options.LiteralMode,
-                    "Unsupported BlastLiteralMode value.");
+                effective = Default;
+                return true;
             }
 
-            if (options.DictionarySize != BlastDictionarySize.Size1024 &&
-                options.DictionarySize != BlastDictionarySize.Size2048 &&
-                options.DictionarySize != BlastDictionarySize.Size4096)
+            if (!options.TryValidate())
             {
-                throw new ArgumentOutOfRangeException(
-                    nameof(options),
-                    options.DictionarySize,
-                    "Unsupported BlastDictionarySize value.");
+                effective = Default;
+                return false;
             }
+
+            effective = options;
+            return true;
+        }
+
+        /// <summary>
+        /// Returns <see langword="true"/> when all option values on this instance are valid;
+        /// never throws.
+        /// </summary>
+        internal bool TryValidate()
+        {
+            bool validMode = LiteralMode == BlastLiteralMode.Binary ||
+                LiteralMode == BlastLiteralMode.Ascii;
+            bool validDict = DictionarySize == BlastDictionarySize.Size1024 ||
+                DictionarySize == BlastDictionarySize.Size2048 ||
+                DictionarySize == BlastDictionarySize.Size4096;
+            return validMode && validDict;
         }
     }
 }

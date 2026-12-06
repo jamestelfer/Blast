@@ -187,13 +187,16 @@ var compressOptions = new BlastCompressOptions
 // In-memory compression returning a newly allocated byte array
 byte[] compressed = BlastCodec.Compress(inputSpan, compressOptions);
 
-// Zero-allocation compression into a caller-supplied buffer
+// Zero-allocation compression into a caller-supplied buffer.
+// Never throws: returns false with bytesWritten = 0 when destination is too small
+// or when options are invalid.
 if (BlastCodec.TryCompress(inputSpan, destinationSpan, out int bytesWritten, compressOptions))
 {
     ReadOnlySpan<byte> stream = destinationSpan[..bytesWritten];
 }
 
-// Exception-free OperationStatus overload
+// Exception-free OperationStatus overload (returns DestinationTooSmall when the buffer
+// is too small, and InvalidData with zero counts when options are invalid)
 OperationStatus status = BlastCodec.Compress(
     inputSpan,
     destinationSpan,
@@ -207,6 +210,12 @@ await using (var compressor = new BlastCompressionStream(outputStream, compressO
     await compressor.WriteAsync(inputMemory, cancellationToken);
 }
 ```
+
+Invalid options (an undefined `BlastLiteralMode` or `BlastDictionarySize`) throw
+`ArgumentOutOfRangeException` from the throwing APIs (`BlastCodec.Compress(ReadOnlySpan<byte>)`
+and `BlastCompressionStream`), return `false` with `bytesWritten = 0` from
+`BlastCodec.TryCompress`, and return `OperationStatus.InvalidData` with zero counts from the
+`OperationStatus` `BlastCodec.Compress` overload.
 
 ## Variations from `blast.c`
 
