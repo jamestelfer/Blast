@@ -1,5 +1,7 @@
 # Design: Resumable Decoder Core, Modern API and Clean-Room Encoder
 
+**Status:** Approved by the orchestrating agent for implementation; pending human review on PR #35.
+
 This document sets out the architecture for modernising the Blast library without breaking existing consumers.
 It serves as the technical plan for sub-issues #24 to #28 under #29, keeping implementation detail for the individual pull requests.
 
@@ -28,7 +30,7 @@ Measurements on the arm64 reference host (Raspberry Pi 5, Cortex-A76, .NET 10.0.
 ### Project and package layout
 
 `Blast/Blast.csproj` changes from `<TargetFramework>netstandard2.0</TargetFramework>` to `<TargetFrameworks>netstandard2.0;net10.0</TargetFrameworks>`.
-The NuGet package (`BlastDecompressor`) automatically packs both `lib/netstandard2.0/Blast.dll` and `lib/net10.0/Blast.dll` with matching XML documentation.
+The NuGet package (`BlastDecompressor`) automatically packs both `lib/netstandard2.0/Blast.dll` and `lib/net10.0/Blast.dll`.
 Consumers on .NET 10+ resolve the `net10.0` asset; consumers on .NET Framework 4.6.1+ or .NET Standard 2.0–compatible runtimes resolve `netstandard2.0`.
 
 ```text
@@ -38,18 +40,18 @@ Blast/
     BlastStatus.cs              # Internal status and error-reason enums
     HuffmanTables.cs            # Static lookup tables (length, distance, ASCII literal)
     SlidingWindow.cs            # 4 KB circular window / copy helpers (if separated)
-  BlastDecoder.cs               # Public compatible API (both TFMs); net10.0 async partial
+  Blast.cs                      # Public BlastDecoder (both TFMs); net10.0 async partial
   BlastException.cs             # Public exception + message constants (both TFMs)
   Modern/                       # Compiled only when $(TargetFramework) == 'net10.0'
-    Blast.cs                    # Static in-memory helpers
+    BlastCodec.cs               # Static in-memory helpers
     BlastDecompressionStream.cs # Readable decompressing Stream
     BlastDecompressOptions.cs   # Options (DBC input, multi-stream, end-marker handling)
-    BlastDecoder.Async.cs       # DecompressAsync on BlastDecoder (or static helper)
+    BlastDecoder.Async.cs       # DecompressAsync and options constructor on BlastDecoder
     DbcHeaderReader.cs          # Internal DATASUS .dbc framing helper (#27)
     ...                         # Encoder types (#28)
 ```
 
-Using a conditional `<Compile Remove="Modern\**\*.cs" Condition="'$(TargetFramework)' == 'netstandard2.0'" />` (paired with minimal `#if NET` guards in shared files such as `BlastDecoder.cs` and `BlastDecoderCore.cs`) keeps the public surface of `netstandard2.0` strictly isolated.
+Using a conditional `<Compile Remove="Modern\**\*.cs" Condition="'$(TargetFramework)' == 'netstandard2.0'" />` (paired with minimal `#if NET` guards in shared files such as `Blast.cs` and `BlastDecoderCore.cs`) keeps the public surface of `netstandard2.0` strictly isolated.
 `PublicApiTest` runs against both assemblies: the `netstandard2.0` assertion continues to verify that only `BlastDecoder` and `BlastException` are exported with exact legacy signatures, while a `net10.0` test pins the expanded public surface.
 
 ### Span support and dependencies on `netstandard2.0`
@@ -67,8 +69,8 @@ Any `net10.0`-only intrinsics or BCL helpers (`BinaryPrimitives.ReadUInt64Little
 
 ### Core type and contract
 
-The core is an internal struct (or sealed class when boxed inside a `Stream` wrapper) named `BlastDecoderCore` that holds all state across calls and never allocates during `Decode`.
-Making `BlastDecoderCore` a mutable `internal struct` (not a `ref struct`, because `BlastDecompressionStream` and async drivers must store it on the heap across `await` boundaries) lets synchronous in-memory callers keep it entirely on the stack while stream and async callers embed it as a field with zero extra object allocations.
+The core is an internal mutable struct named `BlastDecoderCore` that holds all state across calls and never allocates during `Decode`.
+Making it a mutable `internal struct` (not a `ref struct`, because `BlastDecompressionStream` and async drivers must store it on the heap across `await` boundaries) lets synchronous in-memory callers keep it entirely on the stack while stream and async callers embed it as a field with zero extra object allocations.
 
 ```csharp
 internal enum DecodeStatus
@@ -142,7 +144,7 @@ ReadLiteralFlag ─► ReadDictSize ─► TokenLoop ──(copy interrupted)─
 - **Header phases (`ReadLiteralFlag`, `ReadDictSize`).** Each consumes 1 byte (or 8 bits when byte-aligned). Values outside `0..1` or `4..6` transition immediately to `Faulted` with `InvalidLiteralFlag` or `InvalidDictionarySize`.
 - **Token loop (`TokenLoop`).** Runs the tight hot loop whenever input has enough bytes for safe bulk refill (at least 8 bytes remaining) and output has room for a full copy or literal. When approaching the end of either span, it transitions smoothly to a slow path that checks exact bit availability without over-reading, and suspends with `NeedMoreInput` or `OutputFull` before committing a partial token.
 - **Pending copy (`DrainPendingCopy`).** If a copy of length up to 518 bytes exceeds `output.Length`, the core writes as many bytes as fit into `output` (updating the window as it goes), stores the remaining count and distance, and returns `OutputFull`. The next call resumes `DrainPendingCopy` before reading any further bits.
-- **Multi-stream boundary (`StreamBoundary`).** When length `519` (end-of-stream marker) is decoded, any remaining padding bits in the current byte (`_bitCount & 7`) are discarded — matching `BitStream.FlushBits()` — while any whole bytes already prefetched into `_bitBuffer` are pushed back or kept as byte-aligned header bytes for the next stream. Specifically, because a 64-bit bit buffer may have prefetched whole bytes beyond the end-of-stream byte, the core drops only the `(_bitCount & 7)` intra-byte padding bits (or rewinds `bytesConsumed` by `_bitCount >> 3` whole bytes, setting `_bitCount = 0`). Rewinding whole prefetched bytes into the caller's unread input is cleaner: `bytesConsumed` then stops on the exact final byte of the stream, which also supports single-stream callers that inspect trailing data.
+- **Multi-stream boundary (`StreamBoundary`).** When length `519` (end-of-stream marker) is decoded, any remaining intra-byte padding bits (`_bitCount & 7`) are discarded — matching `BitStream.FlushBits()` — while any whole bytes prefetched into `_bitBuffer` are rewound into `bytesConsumed` (`_bitCount >> 3` bytes) and `_bitCount` is cleared to `0`. Rewinding whole prefetched bytes into the caller's unread input ensures `bytesConsumed` stops on the exact final byte of the stream, which also supports single-stream callers that inspect trailing data.
   - When `_multiStream` is `true`, the core resets `_windowPos = 0` and `_streamOutputCount = 0` (independent windows per stream) and checks for another byte: if more bytes exist, it transitions to `ReadLiteralFlag`; if input is exhausted and `isFinalBlock` is `false`, it returns `NeedMoreInput` in `StreamBoundary`; if `isFinalBlock` is `true`, it returns `Done`.
   - When `_multiStream` is `false`, reaching the end-of-stream marker transitions directly to `Done`, leaving any trailing bytes unconsumed.
 
@@ -155,13 +157,13 @@ In a resumable core, running out of input in a non-final call (`isFinalBlock == 
 Only when `isFinalBlock == true` and `input` is exhausted does the core evaluate end-of-input:
 
 1. **In `StreamBoundary`:** clean completion (`Done`).
-2. **In `ReadLiteralFlag` (very first stream, zero bytes ever seen) or `ReadDictSize`:** `InvalidData` (`UnexpectedEndOfInput`). An empty input still fails, matching existing tests (`stream_truncated_in_header_fails`).
+2. **In `ReadLiteralFlag` (zero bytes seen in the first stream) or `ReadDictSize`:** `InvalidData` (`UnexpectedEndOfInput`). An empty input or single-byte header still fails, matching `stream_truncated_in_header_fails`.
 3. **In `TokenLoop` at a symbol boundary with `_bitCount == 0`:** clean completion (`Done`) when `_allowMissingEndMarker` is `true` (otherwise `UnexpectedEndOfInput`).
 4. **In `TokenLoop` at a symbol boundary with `1 <= _bitCount <= 7`:**
    - If `_allowMissingEndMarker` is `true` and all remaining `_bitCount` bits in `_bitBuffer` are `0`, clean completion (`Done`). Because a copy starts with `1`, a binary literal requires 9 bits, and the only all-zero ASCII literal (`0xFF`) requires 14 zero bits, no complete symbol can exist in 1–7 zero bits (identical to the proof in `docs/protocol.md`).
    - Otherwise (any remaining bit is `1`, or `_bitCount >= 8` meaning a truncated symbol spanned into another byte, or a partial copy/literal token is mid-decode), return `InvalidData` (`UnexpectedEndOfInput`).
 
-Because a table-driven decoder may look ahead up to 13 bits, the core must never drop bits from `_bitBuffer` until a symbol has actually been verified to fit within `_bitCount`. Keeping `_bitBuffer` intact until the symbol's full bit length is available guarantees that `NeedMoreInput` and `isFinalBlock == true` always observe the exact bits at the symbol boundary.
+Note that in `TokenLoop`, a symbol boundary with `0` or `1..7` trailing zero bits requires that the bit buffer does not hold unconsumed whole bytes belonging to an incomplete all-zero symbol (for example, a header followed by `0x00`, where `_bitCount == 8`). Because the core never consumes bits from `_bitBuffer` until a symbol's full bit length fits within `_bitCount`, `NeedMoreInput` and `isFinalBlock == true` always observe the exact unconsumed bits at the symbol boundary.
 
 ### Compatible `BlastDecoder.Decompress()` wrapper
 
@@ -180,7 +182,7 @@ Because a table-driven decoder may look ahead up to 13 bits, the core must never
 | `DistanceTooFarBack` | `new BlastException(BlastException.DistanceMessage)` |
 | `UnexpectedEndOfInput` | `new BlastException(BlastException.OutOfInputMessage)` |
 
-Destination stream write exceptions propagate unaltered, matching current behaviour (`docs/protocol.md`).
+`BlastException.OutputMessage` remains as a public constant for compatibility, and the new core does not produce it; destination stream write exceptions propagate unaltered, matching current behaviour (`docs/protocol.md`).
 
 ## 4. Throughput and allocation architecture
 
@@ -188,7 +190,7 @@ Destination stream write exceptions propagate unaltered, matching current behavi
 
 All three Blast Huffman code sets are fixed and complete (`docs/blast-protocol.md`, Appendix B), so their lookup tables are computed once at static initialisation (or stored as `static readonly` arrays) and shared across all threads and calls with zero per-call allocation:
 
-- **Length table (256 entries, 512 B).** Maximum code length is 7 bits (codes are 2–7 bits). A single 128-entry (7-bit) or 256-entry (8-bit) `ushort[]` table indexed by the low 7 bits of `_bitBuffer` resolves every length code in one lookup. Even better, each entry can pack `baseLength`, `extraBits`, and `codeBitLength` into a single `uint` (e.g. `codeBits | (extraBits << 8) | (baseLength << 16)`), collapsing Huffman lookup, base lookup and extra-bit lookup into one array read.
+- **Length table (128 entries, 256–512 B).** Maximum code length is 7 bits (codes are 2–7 bits). A single 128-entry table indexed by the low 7 bits of `_bitBuffer` resolves every length code in one lookup. Packing `baseLength`, `extraBits`, and `codeBitLength` into a single `uint` (512 B total) collapses Huffman lookup, base lookup and extra-bit lookup into one array read.
 - **Distance table (256 entries, 512 B).** Maximum code length is 8 bits (codes are 2–8 bits). A single 256-entry `ushort[]` table indexed by `bitBuffer & 0xFF` resolves every distance high symbol (`0..63`) and its bit length in one lookup.
 - **ASCII literal table (two-level or direct 13-bit table).** Maximum code length is 13 bits (`4..13` bits). Two options exist, both static and thread-safe:
   - **Two-level table (preferred default):** an 8-bit primary table (256 entries, 512 B) resolves all 4–8 bit codes (69 symbols, covering the most frequent English characters such as space, `e`, `t`, `a`, `o`, `i`, `n`, `s`, `r`) in one lookup. Entries with code lengths 9–13 encode an escape offset into a compact secondary table (indexed by the next 5 bits, `<= 32` entries per prefix, total secondary table < 2 KB). The whole table stays well inside L1 data cache (~2.5 KB total).
@@ -204,19 +206,12 @@ At decode time, no per-bit inversion or bit-reversal is required: a single mask 
 The current `BitStream` keeps a 32-bit `int` holding at most 8 bits at a time and calls `InputBuffer.ConsumeByte()` per byte.
 Replacing it with a `ulong _bitBuffer` and `int _bitCount` allows branchless bulk refill on the hot path:
 
-- Whenever `input` has at least 8 unread bytes and `_bitCount <= 56`, a single unaligned 64-bit little-endian load (`BinaryPrimitives.ReadUInt64LittleEndian`) refills up to 7 bytes in one operation:
-  ```csharp
-  // Branchless refill (when inputPos <= input.Length - 8):
-  bitBuffer |= ReadUInt64LittleEndian(input, inputPos) << bitCount;
-  int bytesAdded = (63 - bitCount) >> 3;
-  inputPos += bytesAdded;
-  bitCount += bytesAdded << 3;
-  ```
-- After refill, `bitCount` is always in `56..63` — enough for the worst-case single token without a second refill:
+- Whenever `input` has at least 8 unread bytes and `_bitCount <= 56`, a single unaligned 64-bit little-endian load (`BinaryPrimitives.ReadUInt64LittleEndian`) refills up to 7 bytes in one operation, leaving `_bitCount` in `56..63`.
+- A 56-bit refill covers the worst-case single token without a second refill:
   - Binary literal: `1 + 8 = 9` bits.
   - ASCII literal: `1 + 13 = 14` bits.
   - Copy token: `1 + 7 (len) + 8 (len extra) + 8 (dist) + 6 (dist extra) = 30` bits.
-  In fact, 56 bits can decode 2–6 consecutive tokens before refilling again.
+  In practice, 56 bits can decode 2–6 consecutive tokens before refilling again.
 - Near the end of the input span (`input.Length - inputPos < 8`), the loop falls back to byte-at-a-time refill, checking `_bitCount` before consuming each symbol so look-ahead never causes a spurious `NeedMoreInput` or `UnexpectedEndOfInput`.
 
 ### Sliding window and copy loops
@@ -385,21 +380,14 @@ namespace Blast
             out int bytesConsumed,
             out int bytesWritten,
             BlastDecompressOptions? options = null);
-
-        /// <summary>Stream-to-stream convenience helpers.</summary>
-        public static void Decompress(
-            Stream source,
-            Stream destination,
-            BlastDecompressOptions? options = null);
-
-        public static ValueTask DecompressAsync(
-            Stream source,
-            Stream destination,
-            BlastDecompressOptions? options = null,
-            CancellationToken cancellationToken = default);
     }
 }
 ```
+
+Stream-to-stream decompression stays on `BlastDecoder` (`Decompress` / `DecompressAsync`) and `BlastDecompressionStream`, keeping `BlastCodec` focused strictly on in-memory spans and arrays.
+
+Unlike `BrotliDecoder.TryDecompress` — which returns `false` for both an undersized destination buffer and malformed input — `BlastCodec.TryDecompress` returns `false` solely when `destination` is too small and throws `BlastException` on invalid data.
+This lets callers safely grow the destination buffer and retry on `false` without silently looping on corrupt input, while callers needing an exception-free path can use the `OperationStatus`-returning `BlastCodec.Decompress` overload.
 
 ### Error reporting in the modern API
 
@@ -422,17 +410,18 @@ A DATASUS `.dbc` file consists of:
 
 When `BlastDecompressOptions.InputFormat == BlastInputFormat.DatasusDbc`, an internal `DbcHeaderReader` wrapper runs before `BlastDecoderCore`:
 
-- **Validation:** requires at least 10 bytes to read `H`, requires `H >= 32` (minimum valid DBF header prefix size), and verifies that all `H + 4` framing bytes are present before the compressed stream begins; truncated or invalid headers fail with `BlastException`.
+- **Validation:** requires at least 10 bytes to read `H`, requires `H >= 32` (minimum valid DBF header prefix size), and verifies that all `H + 4` framing bytes are present before the compressed stream begins; truncated or invalid headers fail with `BlastException` (or `OperationStatus.InvalidData` on the `OperationStatus` overload).
 - **Pass-through:** copies the exact `H` header bytes straight to output (whether `Span<byte>`, `Stream`, or `BlastDecompressionStream`), skips the 4-byte CRC (matching `read.dbc`'s `dbc2dbf`, which skips the 4-byte CRC without blocking on CRC verification), and then hands all remaining input bytes to `BlastDecoderCore` with `_multiStream = false`.
 - **Resumability:** `DbcHeaderReader` is itself a tiny state machine (`ReadPrefix` → `CopyHeader` → `SkipCrc` → `DecodePayload`), so `BlastDecompressionStream` and `BlastCodec.TryDecompress` stream `.dbc` inputs cleanly even across small caller buffers with zero buffering of the entire file.
 
 ## 6. Clean-room encoder layout (#28)
 
 The encoder is implemented strictly from `docs/blast-protocol.md` (particularly "Stream header", "Symbol stream", "Encoder guidance" and Appendices A and B) with no reference to external encoder implementations.
+The encoder is `net10.0`-only, keeping the `netstandard2.0` surface frozen to legacy decompression compatibility.
 
 ### Architecture and shared layout
 
-The encoder mirrors the decoder's layered architecture and lives under `Blast/Modern/` (so it is exposed only on `net10.0`, keeping `netstandard2.0` unchanged):
+The encoder mirrors the decoder's layered architecture under `Blast/Modern/`:
 
 - **Internal core (`BlastEncoderCore`):** an internal span-based, resumable state machine with `Encode(ReadOnlySpan<byte> input, Span<byte> output, out int bytesConsumed, out int bytesWritten, bool isFinalBlock) -> OperationStatus`. It never throws or catches.
 - **Static encoding tables (`HuffmanEncodeTables`):** built directly from the code-length lists in `docs/blast-protocol.md` Appendix B (inverted canonical codes, bit-reversed into LSB-first transmission order), containing `(uint bits, byte bitLength)` entries for the 256 ASCII literals, 16 length codes and 64 distance high codes.
@@ -455,18 +444,16 @@ The encoder mirrors the decoder's layered architecture and lives under `Blast/Mo
 ### Testing both builds on a `net10.0` host
 
 Linux/arm64 hosts (and CI on `ubuntu-latest`) have the .NET 10 SDK installed and no .NET Framework runtime.
-Executing a `netstandard2.0` library does not require .NET Framework: a `net10.0` test process can load and execute the `netstandard2.0` assembly directly.
-
-Two clean approaches exist; this design uses **explicit target-framework selection via a project reference property** (a small second test project or a conditional MSBuild property passed by `just test`):
+Executing a `netstandard2.0` library does not require .NET Framework: a `net10.0` test process loads and executes the `netstandard2.0` assembly directly via explicit target-framework selection:
 
 - **`BlastTest` (default):** references `Blast.csproj`, resolving its `net10.0` target when running on `net10.0`. Runs the full corpus through `BlastDecoder.Decompress`, `BlastDecoder.DecompressAsync`, `BlastDecompressionStream` (sync and async, with 1-byte, prime-sized and large chunk sizes), `BlastCodec.Decompress` / `TryDecompress` / `OperationStatus`, DATASUS `.dbc` conversion, encoder round-trips, and `net10.0` public API tests.
-- **Testing the `netstandard2.0` build:** a dedicated `BlastTest.NetStandard20` test project (targeting `net10.0` as the test host and referencing `Blast.csproj` with `SetTargetFramework="TargetFramework=netstandard2.0"`).
-  Using a dedicated `BlastTest.NetStandard20` project is preferred over conditional MSBuild passes because:
-  1. `dotnet test` in the solution runs **both** test projects automatically in one command (`just test` and CI) without extra loops or conditional MSBuild gymnastics.
-  2. `BlastTest.NetStandard20` compiles against `lib/netstandard2.0/Blast.dll`, so any accidental leak of `net10.0`-only types into `netstandard2.0` causes an immediate failure in `PublicApiTest`, and any broken `netstandard2.0` code path fails the entire 51-case corpus test suite.
-  3. It links the shared corpus and legacy compatibility test files directly, avoiding duplicated test code.
+- **`BlastTest.NetStandard20`:** a dedicated test project targeting `net10.0` as the test host and referencing `Blast.csproj` with `SetTargetFramework="TargetFramework=netstandard2.0"`. `Blast.csproj` adds `<InternalsVisibleTo Include="BlastTest.NetStandard20" />` alongside `BlastTest`.
+  Using a dedicated project is preferred over conditional MSBuild passes because:
+  1. `dotnet test` in the solution runs **both** test projects automatically in one command (`just test` and CI) without extra loops.
+  2. `BlastTest.NetStandard20` compiles against `lib/netstandard2.0/Blast.dll`, so any accidental leak of `net10.0`-only types into `netstandard2.0` fails `PublicApiTest` immediately, and any broken `netstandard2.0` code path fails the full 51-case corpus suite.
+  3. Shared corpus and legacy compatibility test files are linked directly, avoiding duplicated test code.
 
-Both projects also validate `Blast.csproj` via `dotnet pack` in a `just pack` recipe (and optionally in CI) to confirm the `.nupkg` contains both `lib/netstandard2.0/Blast.dll` and `lib/net10.0/Blast.dll`.
+A `just pack` recipe (also runnable in CI) runs `dotnet pack` and confirms the `.nupkg` contains both `lib/netstandard2.0/Blast.dll` and `lib/net10.0/Blast.dll`.
 
 ### Test coverage matrix
 
@@ -509,10 +496,17 @@ Each sub-issue delivers one focused PR in order:
 4. **Lock file drift.** Adding `System.Memory` for `netstandard2.0` and a second test project will update `packages.lock.json`. *Mitigation:* regenerate lock files deliberately in #24 only and verify `just restore` (`dotnet restore --locked-mode`) passes cleanly.
 5. **Clean-room discipline for #28.** Reading StormLib, `BlastNative`, or PKWare encoder sources would taint the clean-room requirement. *Mitigation:* treat `docs/blast-protocol.md` as the sole encoder specification and verify output independently against `Blast/reference-code/blast.c`.
 
-### Open questions to settle in implementing PRs
+### Open questions
 
-1. **ASCII literal lookup table layout (#25):** whether a two-level (8 + 5 bit, ~2.5 KB) or flat 13-bit (16 KB) table wins across both `lorem-large.ascii-4096` and `random-64k.ascii-4096` on arm64. Decided by benchmark measurements in #25.
-2. **Output buffer sizing in `BlastDecoder` and `BlastDecompressionStream` (#25, #26):** 16 KB vs 32 KB pooled buffers trade L1 cache residency against fewer `Stream.Read`/`Write` calls. Tuned against `just bench` in #25/#26.
-3. **Static helper class name (#26):** `BlastCodec` is proposed here to avoid colliding with `namespace Blast`; if an alternative name (such as `BlastConvert` or `BlastOperations`) is preferred during design review, #26 can adopt it cleanly with no impact on #24 or #25.
-4. **DATASUS `.dbc` CRC validation (#27):** `read.dbc`'s `dbc2dbf` skips the 4-byte CRC without validating it. The default behaviour matches `dbc2dbf` by skipping those 4 bytes; whether an optional CRC check is ever useful can be reconsidered only if the exact polynomial used by DATASUS is independently documented and verified.
-5. **Encoder compression-level trade-off (#28):** whether `BlastCompressOptions` needs a hash-chain depth / compression-level knob in addition to `LiteralMode` and `DictionarySize`, or whether a single well-tuned default following `docs/blast-protocol.md`'s match-selection heuristics is sufficient.
+#### For human review (PR #35)
+
+1. **`BlastCodec.TryDecompress` semantics on invalid data (#26):** this design has `TryDecompress` return `false` only when `destination` is too small and throw `BlastException` on invalid data, whereas `BrotliDecoder.TryDecompress` returns `false` for both cases (with the `OperationStatus` overload providing the exception-free alternative). Confirm whether throwing on invalid data is preferred.
+2. **Encoder target framework (#28):** this design keeps the clean-room encoder `net10.0`-only so the `netstandard2.0` public surface remains frozen to legacy decompression compatibility. Confirm whether any `netstandard2.0` consumer needs compression support.
+3. **Static helper class name (#26):** `BlastCodec` is proposed to avoid colliding with `namespace Blast`; if another name (such as `BlastConvert` or `BlastOperations`) is preferred, #26 can adopt it with no impact on #24 or #25.
+
+#### To settle in implementing PRs
+
+4. **ASCII literal lookup table layout (#25):** whether a two-level (8 + 5 bit, ~2.5 KB) or flat 13-bit (16 KB) table wins across both `lorem-large.ascii-4096` and `random-64k.ascii-4096` on arm64. Decided by benchmark measurements in #25.
+5. **Output buffer sizing in `BlastDecoder` and `BlastDecompressionStream` (#25, #26):** 16 KB vs 32 KB pooled buffers trade L1 cache residency against fewer `Stream.Read`/`Write` calls. Tuned against `just bench` in #25/#26.
+6. **DATASUS `.dbc` CRC validation (#27):** `read.dbc`'s `dbc2dbf` skips the 4-byte CRC without validating it. The default behaviour matches `dbc2dbf` by skipping those 4 bytes; whether an optional CRC check is ever useful can be reconsidered only if the exact polynomial used by DATASUS is independently documented and verified.
+7. **Encoder compression-level trade-off (#28):** whether `BlastCompressOptions` needs a hash-chain depth / compression-level knob in addition to `LiteralMode` and `DictionarySize`, or whether a single well-tuned default following `docs/blast-protocol.md`'s match-selection heuristics is sufficient.
