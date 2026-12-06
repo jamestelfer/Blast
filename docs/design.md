@@ -361,8 +361,10 @@ namespace Blast
 
         /// <summary>
         /// Attempts to decompress <paramref name="source"/> into <paramref name="destination"/>.
-        /// Returns false if <paramref name="destination"/> is too small; throws <see cref="BlastException"/>
-        /// on invalid compressed data.
+        /// Never throws: returns <see langword="false"/> with <paramref name="bytesWritten"/> set to 0
+        /// when <paramref name="destination"/> is too small, when <paramref name="source"/> is invalid
+        /// or truncated (including malformed DATASUS .dbc framing), or when <paramref name="options"/>
+        /// is invalid.
         /// </summary>
         public static bool TryDecompress(
             ReadOnlySpan<byte> source,
@@ -372,7 +374,8 @@ namespace Blast
 
         /// <summary>
         /// Low-level, exception-free span decompression matching <see cref="System.Buffers.OperationStatus"/>
-        /// conventions (like <c>BrotliDecoder.Decompress</c>).
+        /// conventions (like <c>BrotliDecoder.Decompress</c>). Invalid options return
+        /// <see cref="OperationStatus.InvalidData"/> instead of throwing.
         /// </summary>
         public static OperationStatus Decompress(
             ReadOnlySpan<byte> source,
@@ -386,19 +389,19 @@ namespace Blast
 
 Stream-to-stream decompression stays on `BlastDecoder` (`Decompress` / `DecompressAsync`) and `BlastDecompressionStream`, keeping `BlastCodec` focused strictly on in-memory spans and arrays.
 
-Unlike `BrotliDecoder.TryDecompress` — which returns `false` for both an undersized destination buffer and malformed input — `BlastCodec.TryDecompress` returns `false` solely when `destination` is too small and throws `BlastException` on invalid data.
-This lets callers safely grow the destination buffer and retry on `false` without silently looping on corrupt input, while callers needing an exception-free path can use the `OperationStatus`-returning `BlastCodec.Decompress` overload.
+Matching `BrotliDecoder.TryDecompress`, `BlastCodec.TryDecompress` never throws: it returns `false` with `bytesWritten = 0` in every failure case — a destination that is too small, invalid or truncated compressed data (including malformed DATASUS `.dbc` framing), and invalid options such as an undefined `BlastInputFormat`.
+Callers that must distinguish invalid data from a short destination (for example, to grow the destination buffer and retry without looping on corrupt input) use the `OperationStatus`-returning `BlastCodec.Decompress` overload, which is likewise exception-free and returns `OperationStatus.InvalidData` for invalid options as well as malformed input.
 
 ### Error reporting in the modern API
 
-All throwing decompression APIs on `net10.0` (`BlastDecoder.Decompress`, `BlastDecoder.DecompressAsync`, `BlastDecompressionStream.Read`/`ReadAsync`, `BlastCodec.Decompress`, `BlastCodec.TryDecompress`) throw **`BlastException`** for malformed compressed data, using the same `BlastException` message constants where applicable (plus clear messages for malformed `.dbc` headers).
+All throwing decompression APIs on `net10.0` (`BlastDecoder.Decompress`, `BlastDecoder.DecompressAsync`, `BlastDecompressionStream.Read`/`ReadAsync`, and `BlastCodec.Decompress(ReadOnlySpan<byte>)`) throw **`BlastException`** for malformed compressed data, using the same `BlastException` message constants where applicable (plus clear messages for malformed `.dbc` headers).
 
 Reasoning:
 
-- **Consistency.** Callers migrating from `BlastDecoder.Decompress()` to `DecompressAsync`, `BlastDecompressionStream`, or `BlastCodec.Decompress` catch one exception type (`BlastException`) rather than juggling `BlastException` in one API and `InvalidDataException` in another.
+- **Consistency.** Callers migrating from `BlastDecoder.Decompress()` to `DecompressAsync`, `BlastDecompressionStream`, or `BlastCodec.Decompress(ReadOnlySpan<byte>)` catch one exception type (`BlastException`) rather than juggling `BlastException` in one API and `InvalidDataException` in another.
 - **Binary compatibility.** `BlastException` cannot change its base class from `Exception` to `InvalidDataException` without breaking binary/reflection compatibility (`PublicApiTest` pins `typeof(BlastException).BaseType == typeof(Exception)`). Keeping `BlastException` as the boundary error type preserves compatibility while remaining idiomatic.
-- **Exception-free alternative.** Callers that treat invalid input as a normal control path can use the `OperationStatus`-returning `BlastCodec.Decompress(ReadOnlySpan<byte>, Span<byte>, out int, out int)` overload, which returns `OperationStatus.InvalidData` without throwing.
-- **Standard non-format exceptions.** Argument validation throws `ArgumentNullException` / `ArgumentOutOfRangeException`, disposed streams throw `ObjectDisposedException`, cancelled async operations throw `OperationCanceledException`, and underlying stream I/O failures propagate as-is.
+- **Exception-free `Try` and `OperationStatus` APIs.** A `Try` method never throws: `BlastCodec.TryDecompress` and `BlastCodec.TryCompress` return `false` with `bytesWritten = 0` for every failure, including invalid options. Callers that need to separate invalid data from a short destination without catching exceptions use the `OperationStatus`-returning `BlastCodec.Decompress` and `BlastCodec.Compress` overloads, which return `OperationStatus.InvalidData` for both malformed input and invalid options.
+- **Standard non-format exceptions.** On throwing APIs (`BlastDecoder`, `BlastDecompressionStream`, `BlastCompressionStream`, `BlastCodec.Decompress(ReadOnlySpan<byte>)`, and `BlastCodec.Compress(ReadOnlySpan<byte>)`), argument and option validation throws `ArgumentNullException` / `ArgumentOutOfRangeException` / `ArgumentException`, disposed streams throw `ObjectDisposedException`, cancelled async operations throw `OperationCanceledException`, and underlying stream I/O failures propagate as-is.
 
 ### DATASUS `.dbc` framing (#27)
 
@@ -410,7 +413,7 @@ A DATASUS `.dbc` file consists of:
 
 When `BlastDecompressOptions.InputFormat == BlastInputFormat.DatasusDbc`, an internal `DbcHeaderReader` wrapper runs before `BlastDecoderCore`:
 
-- **Validation:** requires at least 10 bytes to read `H`, requires `H >= 32` (minimum valid DBF header prefix size), and verifies that all `H + 4` framing bytes are present before the compressed stream begins; truncated or invalid headers fail with `BlastException` (or `OperationStatus.InvalidData` on the `OperationStatus` overload).
+- **Validation:** requires at least 10 bytes to read `H`, requires `H >= 32` (minimum valid DBF header prefix size), and verifies that all `H + 4` framing bytes are present before the compressed stream begins; truncated or invalid headers throw `BlastException` on throwing APIs, return `false` with `bytesWritten = 0` on `BlastCodec.TryDecompress`, and return `OperationStatus.InvalidData` on the `OperationStatus` overload.
 - **Pass-through:** copies the exact `H` header bytes straight to output (whether `Span<byte>`, `Stream`, or `BlastDecompressionStream`), skips the 4-byte CRC (matching `read.dbc`'s `dbc2dbf`, which skips the 4-byte CRC without blocking on CRC verification), and then hands all remaining input bytes to `BlastDecoderCore` with `_multiStream = false`.
 - **Resumability:** `DbcHeaderReader` is itself a tiny state machine (`ReadPrefix` → `CopyHeader` → `SkipCrc` → `DecodePayload`), so `BlastDecompressionStream` and `BlastCodec.TryDecompress` stream `.dbc` inputs cleanly even across small caller buffers with zero buffering of the entire file.
 
@@ -437,7 +440,10 @@ The encoder mirrors the decoder's layered architecture under `Blast/Modern/`:
   - `BlastLiteralMode` (`Binary = 0`, `Ascii = 1`) and `BlastDictionarySize` (`Size1024 = 4`, `Size2048 = 5`, `Size4096 = 6`);
   - `BlastCompressOptions` (`LiteralMode`, `DictionarySize`);
   - `BlastCompressionStream : Stream` (write-only, sync and async `ValueTask` writes, writes end-of-stream marker on `Dispose`/`DisposeAsync`);
-  - `BlastCodec.Compress(...)` / `BlastCodec.TryCompress(...)` static helpers matching the decompression overloads.
+  - `BlastCodec.Compress` and `BlastCodec.TryCompress` static helpers matching the decompression overloads:
+    - `BlastCodec.Compress(ReadOnlySpan<byte>, BlastCompressOptions?)` returns a newly allocated `byte[]` and throws `ArgumentException` for invalid options (matching `BlastCompressionStream`).
+    - `BlastCodec.TryCompress(ReadOnlySpan<byte>, Span<byte>, out int, BlastCompressOptions?)` never throws: it returns `false` with `bytesWritten = 0` in every failure case, including an undersized destination buffer or invalid options.
+    - `BlastCodec.Compress(ReadOnlySpan<byte>, Span<byte>, out int, out int, BlastCompressOptions?)` is exception-free and returns `OperationStatus`, returning `OperationStatus.InvalidData` for invalid options and `OperationStatus.DestinationTooSmall` when the destination buffer is too small.
 
 ## 7. Testing and benchmarking for both builds
 
@@ -500,7 +506,7 @@ Each sub-issue delivers one focused PR in order:
 
 #### For human review (PR #35)
 
-1. **`BlastCodec.TryDecompress` semantics on invalid data (#26):** this design has `TryDecompress` return `false` only when `destination` is too small and throw `BlastException` on invalid data, whereas `BrotliDecoder.TryDecompress` returns `false` for both cases (with the `OperationStatus` overload providing the exception-free alternative). Confirm whether throwing on invalid data is preferred.
+1. **`BlastCodec.TryDecompress` semantics on invalid data (#26) — Resolved:** the repository owner ruled that a `Try` method must never throw. `BlastCodec.TryDecompress` and `BlastCodec.TryCompress` return `false` with `bytesWritten = 0` in every failure case (short destination, invalid or truncated input including malformed DATASUS `.dbc` framing, and invalid options), matching `BrotliDecoder.TryDecompress`. The `OperationStatus` overloads of `BlastCodec.Decompress` and `BlastCodec.Compress` are likewise exception-free, returning `OperationStatus.InvalidData` for invalid options as well as malformed data so callers can distinguish invalid input from a short destination.
 2. **Encoder target framework (#28):** this design keeps the clean-room encoder `net10.0`-only so the `netstandard2.0` public surface remains frozen to legacy decompression compatibility. Confirm whether any `netstandard2.0` consumer needs compression support.
 3. **Static helper class name (#26):** `BlastCodec` is proposed to avoid colliding with `namespace Blast`; if another name (such as `BlastConvert` or `BlastOperations`) is preferred, #26 can adopt it with no impact on #24 or #25.
 
