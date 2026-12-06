@@ -4,6 +4,7 @@
 #nullable enable
 
 using System;
+using System.Runtime.CompilerServices;
 using Blast.Core;
 
 namespace Blast
@@ -21,7 +22,6 @@ namespace Blast
     /// </remarks>
     internal struct DbcHeaderReader
     {
-        internal const int HeaderLengthOffset = 8;
         internal const int PrefixLength = 10;
         internal const int MinDbfHeaderLength = 32;
         internal const int CrcLength = 4;
@@ -39,26 +39,23 @@ namespace Blast
             Faulted = 4
         }
 
+        [InlineArray(PrefixLength)]
+        private struct PrefixBuffer
+        {
+            private byte _element0;
+        }
+
         private Phase _phase;
         private int _prefixCount;
+        private int _prefixEmitIndex;
         private int _headerRemaining;
         private int _crcRemaining;
         private DbcErrorReason _error;
-
-        // First 10 bytes buffered across chunk boundaries until bytes 8–9 are validated.
-        private byte _p0, _p1, _p2, _p3, _p4, _p5, _p6, _p7, _p8, _p9;
-        private int _prefixEmitIndex;
+        private PrefixBuffer _prefix;
 
         public DbcErrorReason ErrorReason => _error;
 
-        public bool IsPayloadPhase => _phase == Phase.DecodePayload;
-
-        public static DbcHeaderReader Create()
-        {
-            DbcHeaderReader reader = default;
-            reader._phase = Phase.ReadPrefix;
-            return reader;
-        }
+        public static DbcHeaderReader Create() => new() { _phase = Phase.ReadPrefix };
 
         /// <summary>
         /// Advances the <c>.dbc</c> framing state machine, copying the DBF header into
@@ -81,49 +78,32 @@ namespace Blast
 
             int inPos = 0;
             int outPos = 0;
-            int inLen = input.Length;
-            int outLen = output.Length;
 
             while (true)
             {
                 switch (_phase)
                 {
                     case Phase.Faulted:
-                        bytesConsumed = inPos;
-                        bytesWritten = outPos;
-                        return DecodeStatus.InvalidData;
+                        return Finish(inPos, outPos, DecodeStatus.InvalidData, out bytesConsumed, out bytesWritten);
 
                     case Phase.ReadPrefix:
                         {
-                            while (_prefixCount < PrefixLength && inPos < inLen)
-                            {
-                                SetPrefixByte(_prefixCount++, input[inPos++]);
-                            }
+                            int toRead = Math.Min(PrefixLength - _prefixCount, input.Length - inPos);
+                            input.Slice(inPos, toRead).CopyTo(((Span<byte>)_prefix).Slice(_prefixCount));
+                            inPos += toRead;
+                            _prefixCount += toRead;
 
                             if (_prefixCount < PrefixLength)
                             {
-                                if (isFinalBlock)
-                                {
-                                    _error = DbcErrorReason.TruncatedHeader;
-                                    _phase = Phase.Faulted;
-                                    bytesConsumed = inPos;
-                                    bytesWritten = outPos;
-                                    return DecodeStatus.InvalidData;
-                                }
-
-                                bytesConsumed = inPos;
-                                bytesWritten = outPos;
-                                return DecodeStatus.NeedMoreInput;
+                                return isFinalBlock
+                                    ? Fault(DbcErrorReason.TruncatedHeader, inPos, outPos, out bytesConsumed, out bytesWritten)
+                                    : Finish(inPos, outPos, DecodeStatus.NeedMoreInput, out bytesConsumed, out bytesWritten);
                             }
 
-                            int headerLength = _p8 | (_p9 << 8);
+                            int headerLength = _prefix[8] | (_prefix[9] << 8);
                             if (headerLength < MinDbfHeaderLength)
                             {
-                                _error = DbcErrorReason.InvalidHeaderLength;
-                                _phase = Phase.Faulted;
-                                bytesConsumed = inPos;
-                                bytesWritten = outPos;
-                                return DecodeStatus.InvalidData;
+                                return Fault(DbcErrorReason.InvalidHeaderLength, inPos, outPos, out bytesConsumed, out bytesWritten);
                             }
 
                             _prefixEmitIndex = 0;
@@ -135,73 +115,46 @@ namespace Blast
 
                     case Phase.CopyHeader:
                         {
-                            // First drain the 10 validated prefix bytes into output.
-                            while (_prefixEmitIndex < PrefixLength)
+                            // Drain the 10 validated prefix bytes first.
+                            int prefixRemaining = PrefixLength - _prefixEmitIndex;
+                            if (prefixRemaining > 0)
                             {
-                                if (outPos >= outLen)
-                                {
-                                    if (TryDetectFinalBlockFramingError(inLen - inPos, isFinalBlock))
-                                    {
-                                        bytesConsumed = inPos;
-                                        bytesWritten = outPos;
-                                        return DecodeStatus.InvalidData;
-                                    }
-
-                                    bytesConsumed = inPos;
-                                    bytesWritten = outPos;
-                                    return DecodeStatus.OutputFull;
-                                }
-
-                                output[outPos++] = GetPrefixByte(_prefixEmitIndex++);
-                            }
-
-                            // Then copy the remaining (H - 10) DBF header bytes directly from input to output.
-                            if (_headerRemaining > 0)
-                            {
-                                int inAvail = inLen - inPos;
-                                if (inAvail == 0)
-                                {
-                                    if (isFinalBlock)
-                                    {
-                                        _error = DbcErrorReason.TruncatedHeader;
-                                        _phase = Phase.Faulted;
-                                        bytesConsumed = inPos;
-                                        bytesWritten = outPos;
-                                        return DecodeStatus.InvalidData;
-                                    }
-
-                                    bytesConsumed = inPos;
-                                    bytesWritten = outPos;
-                                    return DecodeStatus.NeedMoreInput;
-                                }
-
-                                int outAvail = outLen - outPos;
+                                int outAvail = output.Length - outPos;
                                 if (outAvail == 0)
                                 {
-                                    if (TryDetectFinalBlockFramingError(inAvail, isFinalBlock))
-                                    {
-                                        bytesConsumed = inPos;
-                                        bytesWritten = outPos;
-                                        return DecodeStatus.InvalidData;
-                                    }
-
-                                    bytesConsumed = inPos;
-                                    bytesWritten = outPos;
-                                    return DecodeStatus.OutputFull;
+                                    return HandleOutputFullDuringHeader(input.Length - inPos, isFinalBlock, inPos, outPos, out bytesConsumed, out bytesWritten);
                                 }
 
-                                int toCopy = _headerRemaining;
-                                if (inAvail < toCopy)
+                                int toEmit = Math.Min(prefixRemaining, outAvail);
+                                ((ReadOnlySpan<byte>)_prefix).Slice(_prefixEmitIndex, toEmit).CopyTo(output.Slice(outPos));
+                                _prefixEmitIndex += toEmit;
+                                outPos += toEmit;
+
+                                if (_prefixEmitIndex < PrefixLength)
                                 {
-                                    toCopy = inAvail;
+                                    return HandleOutputFullDuringHeader(input.Length - inPos, isFinalBlock, inPos, outPos, out bytesConsumed, out bytesWritten);
                                 }
+                            }
 
-                                if (outAvail < toCopy)
+                            // Copy the remaining (H - 10) DBF header bytes directly from input to output.
+                            if (_headerRemaining > 0)
+                            {
+                                int inAvail = input.Length - inPos;
+                                if (inAvail == 0)
                                 {
-                                    toCopy = outAvail;
+                                    return isFinalBlock
+                                        ? Fault(DbcErrorReason.TruncatedHeader, inPos, outPos, out bytesConsumed, out bytesWritten)
+                                        : Finish(inPos, outPos, DecodeStatus.NeedMoreInput, out bytesConsumed, out bytesWritten);
                                 }
 
-                                input.Slice(inPos, toCopy).CopyTo(output.Slice(outPos, toCopy));
+                                int outAvail = output.Length - outPos;
+                                if (outAvail == 0)
+                                {
+                                    return HandleOutputFullDuringHeader(inAvail, isFinalBlock, inPos, outPos, out bytesConsumed, out bytesWritten);
+                                }
+
+                                int toCopy = Math.Min(_headerRemaining, Math.Min(inAvail, outAvail));
+                                input.Slice(inPos, toCopy).CopyTo(output.Slice(outPos));
                                 inPos += toCopy;
                                 outPos += toCopy;
                                 _headerRemaining -= toCopy;
@@ -218,33 +171,21 @@ namespace Blast
 
                     case Phase.SkipCrc:
                         {
+                            int inAvail = input.Length - inPos;
+                            if (inAvail == 0)
+                            {
+                                return isFinalBlock
+                                    ? Fault(DbcErrorReason.TruncatedCrc, inPos, outPos, out bytesConsumed, out bytesWritten)
+                                    : Finish(inPos, outPos, DecodeStatus.NeedMoreInput, out bytesConsumed, out bytesWritten);
+                            }
+
+                            int toSkip = Math.Min(_crcRemaining, inAvail);
+                            inPos += toSkip;
+                            _crcRemaining -= toSkip;
+
                             if (_crcRemaining > 0)
                             {
-                                int inAvail = inLen - inPos;
-                                if (inAvail == 0)
-                                {
-                                    if (isFinalBlock)
-                                    {
-                                        _error = DbcErrorReason.TruncatedCrc;
-                                        _phase = Phase.Faulted;
-                                        bytesConsumed = inPos;
-                                        bytesWritten = outPos;
-                                        return DecodeStatus.InvalidData;
-                                    }
-
-                                    bytesConsumed = inPos;
-                                    bytesWritten = outPos;
-                                    return DecodeStatus.NeedMoreInput;
-                                }
-
-                                int toSkip = inAvail < _crcRemaining ? inAvail : _crcRemaining;
-                                inPos += toSkip;
-                                _crcRemaining -= toSkip;
-
-                                if (_crcRemaining > 0)
-                                {
-                                    continue;
-                                }
+                                continue;
                             }
 
                             _phase = Phase.DecodePayload;
@@ -260,17 +201,14 @@ namespace Blast
                                 out int payloadWritten,
                                 isFinalBlock);
 
-                            bytesConsumed = inPos + payloadConsumed;
-                            bytesWritten = outPos + payloadWritten;
-                            return status;
+                            return Finish(inPos + payloadConsumed, outPos + payloadWritten, status, out bytesConsumed, out bytesWritten);
                         }
                 }
             }
         }
 
-        internal BlastException CreateException(BlastErrorReason coreError)
-        {
-            return _error switch
+        internal BlastException CreateException(BlastErrorReason coreError) =>
+            _error switch
             {
                 DbcErrorReason.TruncatedHeader => new BlastException(TruncatedHeaderMessage),
                 DbcErrorReason.InvalidHeaderLength => new BlastException(InvalidHeaderLengthMessage),
@@ -278,71 +216,58 @@ namespace Blast
                 DbcErrorReason.EmptyPayload => new BlastException(BlastException.OutOfInputMessage),
                 _ => BlastDecoder.CreateException(coreError)
             };
+
+        private DecodeStatus HandleOutputFullDuringHeader(
+            int remainingInputBytes,
+            bool isFinalBlock,
+            int inPos,
+            int outPos,
+            out int bytesConsumed,
+            out int bytesWritten)
+        {
+            if (isFinalBlock)
+            {
+                if (remainingInputBytes < _headerRemaining)
+                {
+                    return Fault(DbcErrorReason.TruncatedHeader, inPos, outPos, out bytesConsumed, out bytesWritten);
+                }
+
+                if (remainingInputBytes < _headerRemaining + _crcRemaining)
+                {
+                    return Fault(DbcErrorReason.TruncatedCrc, inPos, outPos, out bytesConsumed, out bytesWritten);
+                }
+
+                if (remainingInputBytes == _headerRemaining + _crcRemaining)
+                {
+                    return Fault(DbcErrorReason.EmptyPayload, inPos, outPos, out bytesConsumed, out bytesWritten);
+                }
+            }
+
+            return Finish(inPos, outPos, DecodeStatus.OutputFull, out bytesConsumed, out bytesWritten);
         }
 
-        private bool TryDetectFinalBlockFramingError(int remainingInputBytes, bool isFinalBlock)
+        private DecodeStatus Fault(
+            DbcErrorReason reason,
+            int inPos,
+            int outPos,
+            out int bytesConsumed,
+            out int bytesWritten)
         {
-            if (!isFinalBlock)
-            {
-                return false;
-            }
-
-            if (remainingInputBytes < _headerRemaining)
-            {
-                _error = DbcErrorReason.TruncatedHeader;
-                _phase = Phase.Faulted;
-                return true;
-            }
-
-            if (remainingInputBytes < _headerRemaining + _crcRemaining)
-            {
-                _error = DbcErrorReason.TruncatedCrc;
-                _phase = Phase.Faulted;
-                return true;
-            }
-
-            if (remainingInputBytes == _headerRemaining + _crcRemaining)
-            {
-                _error = DbcErrorReason.EmptyPayload;
-                _phase = Phase.Faulted;
-                return true;
-            }
-
-            return false;
+            _error = reason;
+            _phase = Phase.Faulted;
+            return Finish(inPos, outPos, DecodeStatus.InvalidData, out bytesConsumed, out bytesWritten);
         }
 
-        private void SetPrefixByte(int index, byte value)
+        private static DecodeStatus Finish(
+            int inPos,
+            int outPos,
+            DecodeStatus status,
+            out int bytesConsumed,
+            out int bytesWritten)
         {
-            switch (index)
-            {
-                case 0: _p0 = value; break;
-                case 1: _p1 = value; break;
-                case 2: _p2 = value; break;
-                case 3: _p3 = value; break;
-                case 4: _p4 = value; break;
-                case 5: _p5 = value; break;
-                case 6: _p6 = value; break;
-                case 7: _p7 = value; break;
-                case 8: _p8 = value; break;
-                default: _p9 = value; break;
-            }
-        }
-
-        private byte GetPrefixByte(int index)
-        {
-            return index switch
-            {
-                0 => _p0,
-                1 => _p1,
-                2 => _p2,
-                3 => _p3,
-                4 => _p4,
-                5 => _p5,
-                6 => _p6,
-                7 => _p7,
-                8 => _p8,
-                _ => _p9
-            };
+            bytesConsumed = inPos;
+            bytesWritten = outPos;
+            return status;
         }
     }
 

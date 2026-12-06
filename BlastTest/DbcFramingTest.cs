@@ -23,6 +23,17 @@ namespace BlastTests
 {
     public class DbcFramingTest
     {
+        public enum ApiKind
+        {
+            BlastDecoderSync,
+            BlastDecoderAsync,
+            DecompressionStreamSync,
+            DecompressionStreamAsync,
+            CodecDecompress,
+            CodecTryDecompress,
+            CodecOperationStatus
+        }
+
         private static readonly JsonSerializerOptions ManifestJsonOptions = new()
         {
             PropertyNameCaseInsensitive = true
@@ -41,302 +52,31 @@ namespace BlastTests
 
         private static readonly byte[] SampleDecoded = Encoding.ASCII.GetBytes("AIAIAIAIAIAIA");
 
-        public static IEnumerable<object[]> DbcCorpusCases() =>
-            Manifest.Value.Entries
+        private static readonly ApiKind[] AllApis = Enum.GetValues<ApiKind>();
+
+        private static readonly string[] DbcCorpusIds =
+            LoadManifest().Entries
                 .Where(e => string.Equals(e.Container, "dbc", StringComparison.Ordinal))
-                .Select(e => new object[] { e.Id });
+                .Select(e => e.Id)
+                .ToArray();
 
-        [Fact]
-        public void manifest_contains_at_least_one_dbc_case()
-        {
-            DbcCorpusCases().ShouldNotBeEmpty();
-        }
+        public static IEnumerable<object[]> DbcCorpusCases() =>
+            DbcCorpusIds.Select(id => new object[] { id });
 
-        [Fact]
-        public void dbc_header_reader_contains_no_exception_keywords()
-        {
-            string repoRoot = GetRepositoryRoot();
-            string path = Path.Combine(repoRoot, "Blast", "Modern", "DbcHeaderReader.cs");
-            File.Exists(path).ShouldBeTrue();
+        public static IEnumerable<object[]> DbcCorpusByApi() =>
+            from id in DbcCorpusIds
+            from api in AllApis
+            select new object[] { id, api };
 
-            string source = File.ReadAllText(path);
-            string stripped = StripCommentsAndStrings(source);
-            var forbidden = new Regex(@"\b(throw|try|catch|finally)\b", RegexOptions.Compiled);
-            var match = forbidden.Match(stripped);
-
-            match.Success.ShouldBeFalse(
-                $"DbcHeaderReader.cs must not contain '{match.Value}' so the framing path stays exception-free");
-        }
-
-        [Theory]
-        [MemberData(nameof(DbcCorpusCases))]
-        public async Task dbc_corpus_matches_header_plus_body_across_all_net10_apis(string caseId)
-        {
-            var (dbcBytes, headerLength, expectedDbf) = LoadDbcCase(caseId);
-
-            // 1. BlastDecoder.Decompress (sync)
-            using (var input = new MemoryStream(dbcBytes, writable: false))
-            using (var output = new MemoryStream())
+        public static IEnumerable<object[]> DbcCorpusChunkModes() =>
+            from id in DbcCorpusIds
+            from mode in new (bool AsyncMode, int SourceChunk, int ReadChunk)[]
             {
-                new BlastDecoder(input, output, DbcOptions).Decompress();
-                AssertBytesEqual(expectedDbf, output.ToArray(), $"{caseId}: BlastDecoder.Decompress");
+                (false, 251, 1),
+                (true, 1021, 1),
+                (false, 1, 4096)
             }
-
-            // 2. BlastDecoder.DecompressAsync (async)
-            using (var input = new MemoryStream(dbcBytes, writable: false))
-            using (var output = new MemoryStream())
-            {
-                await new BlastDecoder(input, output, DbcOptions).DecompressAsync();
-                AssertBytesEqual(expectedDbf, output.ToArray(), $"{caseId}: BlastDecoder.DecompressAsync");
-            }
-
-            // 3. BlastDecompressionStream (sync)
-            using (var source = new MemoryStream(dbcBytes, writable: false))
-            using (var stream = new BlastDecompressionStream(source, DbcOptions))
-            {
-                byte[] actual = ReadAllSync(stream, chunkSize: 4096);
-                AssertBytesEqual(expectedDbf, actual, $"{caseId}: BlastDecompressionStream.Read");
-            }
-
-            // 4. BlastDecompressionStream (async)
-            using (var source = new ChunkedStream(dbcBytes, maxReadSize: 1024, yieldAsync: true))
-            await using (var stream = new BlastDecompressionStream(source, DbcOptions))
-            {
-                byte[] actual = await ReadAllAsync(stream, chunkSize: 4096);
-                AssertBytesEqual(expectedDbf, actual, $"{caseId}: BlastDecompressionStream.ReadAsync");
-            }
-
-            // 5. BlastCodec.Decompress (allocating byte[])
-            AssertBytesEqual(
-                expectedDbf,
-                BlastCodec.Decompress(dbcBytes, DbcOptions),
-                $"{caseId}: BlastCodec.Decompress(span)");
-
-            // 6. BlastCodec.TryDecompress (exact, 1-byte short, and smaller than header)
-            byte[] dest = new byte[expectedDbf.Length];
-            BlastCodec.TryDecompress(dbcBytes, dest, out int tryWritten, DbcOptions).ShouldBeTrue();
-            tryWritten.ShouldBe(expectedDbf.Length);
-            AssertBytesEqual(expectedDbf, dest, $"{caseId}: BlastCodec.TryDecompress");
-
-            byte[] oneShort = new byte[expectedDbf.Length - 1];
-            BlastCodec.TryDecompress(dbcBytes, oneShort, out int shortWritten, DbcOptions).ShouldBeFalse();
-            shortWritten.ShouldBe(0);
-
-            byte[] headerShort = new byte[headerLength - 1];
-            BlastCodec.TryDecompress(dbcBytes, headerShort, out int headerShortWritten, DbcOptions).ShouldBeFalse();
-            headerShortWritten.ShouldBe(0);
-
-            byte[] prefixShort = new byte[5];
-            BlastCodec.TryDecompress(dbcBytes, prefixShort, out int prefixShortWritten, DbcOptions).ShouldBeFalse();
-            prefixShortWritten.ShouldBe(0);
-
-            // 7. BlastCodec.Decompress (OperationStatus)
-            byte[] opDest = new byte[expectedDbf.Length];
-            BlastCodec.Decompress(dbcBytes, opDest, out int consumed, out int opWritten, DbcOptions)
-                .ShouldBe(OperationStatus.Done);
-            consumed.ShouldBe(dbcBytes.Length);
-            opWritten.ShouldBe(expectedDbf.Length);
-            AssertBytesEqual(expectedDbf, opDest, $"{caseId}: BlastCodec.Decompress(OperationStatus)");
-
-            BlastCodec.Decompress(dbcBytes, oneShort, out _, out int partialWritten, DbcOptions)
-                .ShouldBe(OperationStatus.DestinationTooSmall);
-            partialWritten.ShouldBeGreaterThanOrEqualTo(headerLength);
-            partialWritten.ShouldBeLessThanOrEqualTo(oneShort.Length);
-            AssertBytesEqual(expectedDbf[..headerLength], oneShort[..headerLength], $"{caseId}: OperationStatus header prefix");
-
-            BlastCodec.Decompress(dbcBytes, headerShort, out _, out int partialHeaderWritten, DbcOptions)
-                .ShouldBe(OperationStatus.DestinationTooSmall);
-            partialHeaderWritten.ShouldBe(headerShort.Length);
-            AssertBytesEqual(expectedDbf[..headerShort.Length], headerShort, $"{caseId}: OperationStatus partial header");
-        }
-
-        [Theory]
-        [MemberData(nameof(DbcCorpusCases))]
-        public async Task dbc_decompression_stream_handles_one_byte_reads_sync_and_async(string caseId)
-        {
-            var (dbcBytes, _, expectedDbf) = LoadDbcCase(caseId);
-
-            // 1-byte reads on sync stream (including ReadByte across prefix, header, CRC and payload).
-            using (var source = new ChunkedStream(dbcBytes, maxReadSize: 251, yieldAsync: false))
-            using (var stream = new BlastDecompressionStream(source, DbcOptions))
-            {
-                byte[] actual = ReadAllSync(stream, chunkSize: 1);
-                AssertBytesEqual(expectedDbf, actual, $"{caseId}: sync 1-byte reads");
-            }
-
-            // 1-byte reads on async stream with small yielding source chunks crossing header/CRC boundaries.
-            using (var source = new ChunkedStream(dbcBytes, maxReadSize: 1021, yieldAsync: true))
-            await using (var stream = new BlastDecompressionStream(source, DbcOptions))
-            {
-                byte[] actual = await ReadAllAsync(stream, chunkSize: 1);
-                AssertBytesEqual(expectedDbf, actual, $"{caseId}: async 1-byte reads");
-            }
-        }
-
-        [Fact]
-        public async Task dbc_header_reader_handles_one_byte_input_and_output_slices()
-        {
-            byte[] header = CreateHeader(headerLength: 64);
-            byte[] crc = { 0x11, 0x22, 0x33, 0x44 };
-            byte[] dbc = Combine(header, crc, SamplePayload);
-            byte[] expected = Combine(header, SampleDecoded);
-
-            // Drive DbcHeaderReader directly with 1-byte input and 1-byte output slices.
-            var core = BlastDecoderCore.Create(multiStream: false, allowMissingEndMarker: true);
-            var reader = DbcHeaderReader.Create();
-            try
-            {
-                using var output = new MemoryStream();
-                byte[] outSlice = new byte[1];
-                int inPos = 0;
-
-                while (true)
-                {
-                    int inCount = inPos < dbc.Length ? 1 : 0;
-                    bool isFinal = inPos >= dbc.Length;
-                    DecodeStatus status = reader.Decode(
-                        ref core,
-                        dbc.AsSpan(inPos, inCount),
-                        outSlice,
-                        out int consumed,
-                        out int written,
-                        isFinal);
-
-                    inPos += consumed;
-                    if (written > 0)
-                    {
-                        output.Write(outSlice, 0, written);
-                    }
-
-                    if (status == DecodeStatus.Done)
-                    {
-                        break;
-                    }
-
-                    status.ShouldNotBe(DecodeStatus.InvalidData);
-                }
-
-                inPos.ShouldBe(dbc.Length);
-                AssertBytesEqual(expected, output.ToArray(), "DbcHeaderReader 1x1 byte slices");
-            }
-            finally
-            {
-                core.Dispose();
-            }
-
-            // Also verify 1-byte source chunks and 1-byte reads through BlastDecompressionStream (sync & async).
-            using (var source = new ChunkedStream(dbc, maxReadSize: 1, yieldAsync: false))
-            using (var stream = new BlastDecompressionStream(source, DbcOptions))
-            {
-                AssertBytesEqual(expected, ReadAllSync(stream, chunkSize: 1), "sync 1x1");
-            }
-
-            using (var source = new ChunkedStream(dbc, maxReadSize: 1, yieldAsync: true))
-            await using (var stream = new BlastDecompressionStream(source, DbcOptions))
-            {
-                AssertBytesEqual(expected, await ReadAllAsync(stream, chunkSize: 1), "async 1x1");
-            }
-
-            // And ReadByte() directly.
-            using (var source = new ChunkedStream(dbc, maxReadSize: 3, yieldAsync: false))
-            using (var stream = new BlastDecompressionStream(source, DbcOptions))
-            {
-                var bytes = new List<byte>(expected.Length);
-                int b;
-                while ((b = stream.ReadByte()) != -1)
-                {
-                    bytes.Add((byte)b);
-                }
-
-                stream.ReadByte().ShouldBe(-1);
-                AssertBytesEqual(expected, bytes.ToArray(), "ReadByte");
-            }
-        }
-
-        [Fact]
-        public async Task dbc_ignores_trailing_bytes_after_single_stream_and_ignores_allow_concatenated_streams()
-        {
-            byte[] header = CreateHeader(headerLength: 32);
-            byte[] crc = { 0xAA, 0xBB, 0xCC, 0xDD };
-            // Append both a second valid implode stream and arbitrary trailing junk.
-            byte[] trailing = Combine(SamplePayload, new byte[] { 0xDE, 0xAD, 0xBE, 0xEF });
-            byte[] dbc = Combine(header, crc, SamplePayload, trailing);
-            byte[] expected = Combine(header, SampleDecoded);
-
-            var optionsWithConcat = new BlastDecompressOptions
-            {
-                InputFormat = BlastInputFormat.DatasusDbc,
-                AllowConcatenatedStreams = true
-            };
-
-            // BlastCodec.Decompress(span)
-            AssertBytesEqual(expected, BlastCodec.Decompress(dbc, optionsWithConcat), "trailing: Decompress(span)");
-
-            // BlastCodec.TryDecompress
-            byte[] dest = new byte[expected.Length];
-            BlastCodec.TryDecompress(dbc, dest, out int written, optionsWithConcat).ShouldBeTrue();
-            written.ShouldBe(expected.Length);
-            AssertBytesEqual(expected, dest, "trailing: TryDecompress");
-
-            // BlastCodec.Decompress(OperationStatus) stops at exact end of single stream
-            byte[] opDest = new byte[expected.Length];
-            BlastCodec.Decompress(dbc, opDest, out int consumed, out int opWritten, optionsWithConcat)
-                .ShouldBe(OperationStatus.Done);
-            consumed.ShouldBe(header.Length + crc.Length + SamplePayload.Length);
-            opWritten.ShouldBe(expected.Length);
-            AssertBytesEqual(expected, opDest, "trailing: OperationStatus");
-
-            // BlastDecoder sync and async
-            using (var input = new MemoryStream(dbc, writable: false))
-            using (var output = new MemoryStream())
-            {
-                new BlastDecoder(input, output, optionsWithConcat).Decompress();
-                AssertBytesEqual(expected, output.ToArray(), "trailing: BlastDecoder.Decompress");
-            }
-
-            using (var input = new MemoryStream(dbc, writable: false))
-            using (var output = new MemoryStream())
-            {
-                await new BlastDecoder(input, output, optionsWithConcat).DecompressAsync();
-                AssertBytesEqual(expected, output.ToArray(), "trailing: BlastDecoder.DecompressAsync");
-            }
-
-            // BlastDecompressionStream sync and async
-            using (var source = new MemoryStream(dbc, writable: false))
-            using (var stream = new BlastDecompressionStream(source, optionsWithConcat))
-            {
-                AssertBytesEqual(expected, ReadAllSync(stream, chunkSize: 16), "trailing: Stream.Read");
-            }
-
-            using (var source = new ChunkedStream(dbc, maxReadSize: 7, yieldAsync: true))
-            await using (var stream = new BlastDecompressionStream(source, optionsWithConcat))
-            {
-                AssertBytesEqual(expected, await ReadAllAsync(stream, chunkSize: 16), "trailing: Stream.ReadAsync");
-            }
-        }
-
-        [Fact]
-        public async Task dbc_respects_allow_missing_end_marker_option()
-        {
-            byte[] header = CreateHeader(headerLength: 32);
-            byte[] crc = { 0x01, 0x02, 0x03, 0x04 };
-            // Single literal 'A' with zero padding bits and no end-of-stream marker.
-            byte[] noEndMarkerPayload = { 0x00, 0x04, 0x82, 0x00 };
-            byte[] dbc = Combine(header, crc, noEndMarkerPayload);
-            byte[] expected = Combine(header, new byte[] { (byte)'A' });
-
-            // Default AllowMissingEndMarker = true succeeds.
-            AssertBytesEqual(expected, BlastCodec.Decompress(dbc, DbcOptions), "missing end marker allowed");
-
-            // AllowMissingEndMarker = false fails across all APIs with OutOfInputMessage.
-            var strictDbc = new BlastDecompressOptions
-            {
-                InputFormat = BlastInputFormat.DatasusDbc,
-                AllowMissingEndMarker = false
-            };
-
-            await AssertInvalidAcrossAllApisAsync(dbc, BlastException.OutOfInputMessage, strictDbc);
-        }
+            select new object[] { id, mode.AsyncMode, mode.SourceChunk, mode.ReadChunk };
 
         public static IEnumerable<object[]> MalformedDbcCases()
         {
@@ -367,6 +107,223 @@ namespace BlastTests
             // 6. Invalid implode header after valid DBC framing
             yield return new object[] { "bad-literal-flag", Combine(CreateHeader(32), new byte[4], new byte[] { 0x02, 0x04 }), BlastException.LiteralFlagMessage };
             yield return new object[] { "bad-dict-size", Combine(CreateHeader(32), new byte[4], new byte[] { 0x00, 0x07 }), BlastException.DictionarySizeMessage };
+        }
+
+        [Fact]
+        public void manifest_contains_at_least_one_dbc_case()
+        {
+            DbcCorpusCases().ShouldNotBeEmpty();
+        }
+
+        [Fact]
+        public void dbc_header_reader_contains_no_exception_keywords()
+        {
+            string path = Path.Combine(FindAncestorDirectory("Blast.sln"), "Blast", "Modern", "DbcHeaderReader.cs");
+            string source = File.ReadAllText(path);
+            string stripped = Regex.Replace(source, @"//[^\n]*|/\*[\s\S]*?\*/|""(?:\\.|[^""\\])*""", " ");
+            var match = Regex.Match(stripped, @"\b(throw|try|catch|finally)\b");
+            match.Success.ShouldBeFalse(
+                $"DbcHeaderReader.cs must not contain '{match.Value}' so the framing path stays exception-free");
+        }
+
+        [Theory]
+        [MemberData(nameof(DbcCorpusByApi))]
+        public async Task dbc_corpus_matches_header_plus_body(string caseId, ApiKind api)
+        {
+            var (dbcBytes, _, expectedDbf) = LoadDbcCase(caseId);
+            byte[] actual = await DecodeWithApiAsync(api, dbcBytes, DbcOptions, expectedDbf.Length, expectedConsumed: dbcBytes.Length);
+            AssertBytesEqual(expectedDbf, actual, $"{caseId}: {api}");
+        }
+
+        [Theory]
+        [MemberData(nameof(DbcCorpusCases))]
+        public void dbc_corpus_undersized_destination_behaves_consistently(string caseId)
+        {
+            var (dbcBytes, headerLength, expectedDbf) = LoadDbcCase(caseId);
+
+            // TryDecompress returns false and bytesWritten == 0 when destination is shorter than full output.
+            foreach (int length in new[] { expectedDbf.Length - 1, headerLength - 1, 5, 0 })
+            {
+                BlastCodec.TryDecompress(dbcBytes, new byte[length], out int written, DbcOptions).ShouldBeFalse();
+                written.ShouldBe(0);
+            }
+
+            // OperationStatus returns DestinationTooSmall and writes header bytes into partial destination.
+            byte[] oneShort = new byte[expectedDbf.Length - 1];
+            BlastCodec.Decompress(dbcBytes, oneShort, out _, out int partialWritten, DbcOptions)
+                .ShouldBe(OperationStatus.DestinationTooSmall);
+            partialWritten.ShouldBeInRange(headerLength, oneShort.Length);
+            AssertBytesEqual(expectedDbf[..headerLength], oneShort[..headerLength], $"{caseId}: OperationStatus header prefix");
+
+            byte[] headerShort = new byte[headerLength - 1];
+            BlastCodec.Decompress(dbcBytes, headerShort, out _, out int partialHeaderWritten, DbcOptions)
+                .ShouldBe(OperationStatus.DestinationTooSmall);
+            partialHeaderWritten.ShouldBe(headerShort.Length);
+            AssertBytesEqual(expectedDbf[..headerShort.Length], headerShort, $"{caseId}: OperationStatus partial header");
+        }
+
+        [Theory]
+        [MemberData(nameof(DbcCorpusChunkModes))]
+        public async Task dbc_corpus_stream_handles_chunked_reads(
+            string caseId,
+            bool asyncMode,
+            int sourceChunk,
+            int readChunk)
+        {
+            var (dbcBytes, _, expectedDbf) = LoadDbcCase(caseId);
+
+            using var source = new ChunkedStream(dbcBytes, maxReadSize: sourceChunk, yieldAsync: asyncMode);
+            await using var stream = new BlastDecompressionStream(source, DbcOptions);
+            byte[] actual = asyncMode
+                ? await ReadAllAsync(stream, readChunk)
+                : ReadAllSync(stream, readChunk);
+
+            AssertBytesEqual(expectedDbf, actual, $"{caseId}: async={asyncMode}, src={sourceChunk}, dst={readChunk}");
+        }
+
+        [Theory]
+        [InlineData(32)]
+        [InlineData(64)]
+        [InlineData(32768)] // Exercises unsigned 16-bit header length H >= 0x8000 (high bit set in byte 9).
+        public async Task dbc_header_length_and_one_byte_boundary_straddling_work(int headerLength)
+        {
+            byte[] header = CreateHeader(headerLength);
+            byte[] crc = { 0x11, 0x22, 0x33, 0x44 };
+            byte[] dbc = Combine(header, crc, SamplePayload);
+            byte[] expected = Combine(header, SampleDecoded);
+
+            // For smaller headers, drive 1x1 byte slices through DbcHeaderReader and both sync/async streams.
+            // For the 32 KB unsigned-H case, drive 1-byte input chunks so every framing boundary is crossed.
+            int outSliceSize = headerLength <= 64 ? 1 : 4096;
+            byte[] coreActual = DecodeCoreChunked(dbc, inputChunk: 1, outputChunk: outSliceSize, out int totalConsumed);
+            totalConsumed.ShouldBe(dbc.Length);
+            AssertBytesEqual(expected, coreActual, $"core H={headerLength}");
+
+            using (var source = new ChunkedStream(dbc, maxReadSize: 1, yieldAsync: false))
+            using (var stream = new BlastDecompressionStream(source, DbcOptions))
+            {
+                AssertBytesEqual(expected, ReadAllSync(stream, chunkSize: outSliceSize), $"sync H={headerLength}");
+            }
+
+            if (headerLength <= 64)
+            {
+                using (var source = new ChunkedStream(dbc, maxReadSize: 1, yieldAsync: true))
+                await using (var stream = new BlastDecompressionStream(source, DbcOptions))
+                {
+                    AssertBytesEqual(expected, await ReadAllAsync(stream, chunkSize: 1), $"async H={headerLength}");
+                }
+
+                // Also verify ReadByte() directly across prefix, header, CRC and payload.
+                using (var source = new ChunkedStream(dbc, maxReadSize: 3, yieldAsync: false))
+                using (var stream = new BlastDecompressionStream(source, DbcOptions))
+                {
+                    var bytes = new List<byte>(expected.Length);
+                    int b;
+                    while ((b = stream.ReadByte()) != -1)
+                    {
+                        bytes.Add((byte)b);
+                    }
+
+                    stream.ReadByte().ShouldBe(-1);
+                    AssertBytesEqual(expected, bytes.ToArray(), $"ReadByte H={headerLength}");
+                }
+            }
+            else
+            {
+                // Confirm in-memory APIs also handle unsigned H >= 32768.
+                AssertBytesEqual(expected, BlastCodec.Decompress(dbc, DbcOptions), $"codec H={headerLength}");
+            }
+        }
+
+        [Fact]
+        public void dbc_header_reader_split_at_every_single_offset_across_header_and_crc()
+        {
+            byte[] header = CreateHeader(headerLength: 48);
+            byte[] crc = { 0x11, 0x22, 0x33, 0x44 };
+            byte[] dbc = Combine(header, crc, SamplePayload);
+            byte[] expected = Combine(header, SampleDecoded);
+
+            // Split the input into two chunks at every possible offset 1..(H + 4 + payload - 1).
+            for (int split = 1; split < dbc.Length; split++)
+            {
+                var core = BlastDecoderCore.Create(multiStream: false, allowMissingEndMarker: true);
+                var reader = DbcHeaderReader.Create();
+                try
+                {
+                    byte[] output = new byte[expected.Length];
+                    DecodeStatus s1 = reader.Decode(
+                        ref core,
+                        dbc.AsSpan(0, split),
+                        output,
+                        out int c1,
+                        out int w1,
+                        isFinalBlock: false);
+                    s1.ShouldBe(DecodeStatus.NeedMoreInput, $"split={split}");
+                    c1.ShouldBe(split, $"split={split}");
+
+                    DecodeStatus s2 = reader.Decode(
+                        ref core,
+                        dbc.AsSpan(split),
+                        output.AsSpan(w1),
+                        out int c2,
+                        out int w2,
+                        isFinalBlock: true);
+                    s2.ShouldBe(DecodeStatus.Done, $"split={split}");
+                    (c1 + c2).ShouldBe(dbc.Length, $"split={split}");
+                    (w1 + w2).ShouldBe(expected.Length, $"split={split}");
+                    AssertBytesEqual(expected, output, $"split={split}");
+                }
+                finally
+                {
+                    core.Dispose();
+                }
+            }
+        }
+
+        [Fact]
+        public async Task dbc_ignores_trailing_bytes_after_single_stream_and_ignores_allow_concatenated_streams()
+        {
+            byte[] header = CreateHeader(headerLength: 32);
+            byte[] crc = { 0xAA, 0xBB, 0xCC, 0xDD };
+            byte[] trailing = Combine(SamplePayload, new byte[] { 0xDE, 0xAD, 0xBE, 0xEF });
+            byte[] dbc = Combine(header, crc, SamplePayload, trailing);
+            byte[] expected = Combine(header, SampleDecoded);
+
+            var optionsWithConcat = new BlastDecompressOptions
+            {
+                InputFormat = BlastInputFormat.DatasusDbc,
+                AllowConcatenatedStreams = true
+            };
+
+            int expectedConsumed = header.Length + crc.Length + SamplePayload.Length;
+            foreach (ApiKind api in AllApis)
+            {
+                byte[] actual = await DecodeWithApiAsync(api, dbc, optionsWithConcat, expected.Length, expectedConsumed);
+                AssertBytesEqual(expected, actual, $"trailing: {api}");
+            }
+        }
+
+        [Fact]
+        public async Task dbc_respects_allow_missing_end_marker_option()
+        {
+            byte[] header = CreateHeader(headerLength: 32);
+            byte[] crc = { 0x01, 0x02, 0x03, 0x04 };
+            // Single literal 'A' with zero padding bits and no end-of-stream marker.
+            byte[] noEndMarkerPayload = { 0x00, 0x04, 0x82, 0x00 };
+            byte[] dbc = Combine(header, crc, noEndMarkerPayload);
+            byte[] expected = Combine(header, new byte[] { (byte)'A' });
+
+            // Default AllowMissingEndMarker = true succeeds.
+            AssertBytesEqual(expected, BlastCodec.Decompress(dbc, DbcOptions), "missing end marker allowed");
+
+            // AllowMissingEndMarker = false fails across all APIs with OutOfInputMessage.
+            var strictDbc = new BlastDecompressOptions
+            {
+                InputFormat = BlastInputFormat.DatasusDbc,
+                AllowMissingEndMarker = false
+            };
+
+            await AssertInvalidAcrossAllApisAsync(dbc, BlastException.OutOfInputMessage, strictDbc);
         }
 
         [Theory]
@@ -401,7 +358,7 @@ namespace BlastTests
         }
 
         [Fact]
-        public async Task invalid_input_format_enum_value_throws_argument_out_of_range()
+        public void invalid_input_format_enum_value_throws_argument_out_of_range()
         {
             var badOptions = new BlastDecompressOptions { InputFormat = (BlastInputFormat)99 };
             byte[] dummy = { 0x00, 0x04, 0x01, 0xff };
@@ -411,7 +368,6 @@ namespace BlastTests
             Should.Throw<ArgumentOutOfRangeException>(() => BlastCodec.Decompress(dummy, badOptions));
             Should.Throw<ArgumentOutOfRangeException>(() => BlastCodec.TryDecompress(dummy, new byte[16], out _, badOptions));
             Should.Throw<ArgumentOutOfRangeException>(() => BlastCodec.Decompress(dummy, new byte[16], out _, out _, badOptions));
-            await Task.CompletedTask;
         }
 
         [Fact]
@@ -421,55 +377,141 @@ namespace BlastTests
             new BlastDecompressOptions().InputFormat.ShouldBe(BlastInputFormat.Raw);
         }
 
+        private static async Task<byte[]> DecodeWithApiAsync(
+            ApiKind api,
+            byte[] inputBytes,
+            BlastDecompressOptions options,
+            int expectedLength,
+            int expectedConsumed)
+        {
+            switch (api)
+            {
+                case ApiKind.BlastDecoderSync:
+                    using (var input = new MemoryStream(inputBytes, writable: false))
+                    using (var output = new MemoryStream())
+                    {
+                        new BlastDecoder(input, output, options).Decompress();
+                        return output.ToArray();
+                    }
+
+                case ApiKind.BlastDecoderAsync:
+                    using (var input = new MemoryStream(inputBytes, writable: false))
+                    using (var output = new MemoryStream())
+                    {
+                        await new BlastDecoder(input, output, options).DecompressAsync();
+                        return output.ToArray();
+                    }
+
+                case ApiKind.DecompressionStreamSync:
+                    using (var source = new MemoryStream(inputBytes, writable: false))
+                    using (var stream = new BlastDecompressionStream(source, options))
+                    {
+                        return ReadAllSync(stream, chunkSize: 4096);
+                    }
+
+                case ApiKind.DecompressionStreamAsync:
+                    using (var source = new ChunkedStream(inputBytes, maxReadSize: 1024, yieldAsync: true))
+                    await using (var stream = new BlastDecompressionStream(source, options))
+                    {
+                        return await ReadAllAsync(stream, chunkSize: 4096);
+                    }
+
+                case ApiKind.CodecDecompress:
+                    return BlastCodec.Decompress(inputBytes, options);
+
+                case ApiKind.CodecTryDecompress:
+                    {
+                        byte[] dest = new byte[expectedLength];
+                        BlastCodec.TryDecompress(inputBytes, dest, out int written, options).ShouldBeTrue();
+                        written.ShouldBe(expectedLength);
+                        return dest;
+                    }
+
+                case ApiKind.CodecOperationStatus:
+                    {
+                        byte[] dest = new byte[expectedLength];
+                        BlastCodec.Decompress(inputBytes, dest, out int consumed, out int written, options)
+                            .ShouldBe(OperationStatus.Done);
+                        consumed.ShouldBe(expectedConsumed);
+                        written.ShouldBe(expectedLength);
+                        return dest;
+                    }
+
+                default:
+                    throw new ArgumentOutOfRangeException(nameof(api), api, null);
+            }
+        }
+
         private static async Task AssertInvalidAcrossAllApisAsync(
             byte[] inputBytes,
             string expectedMessage,
             BlastDecompressOptions options)
         {
-            // 1. BlastCodec.Decompress (allocating)
-            Should.Throw<BlastException>(() => BlastCodec.Decompress(inputBytes, options))
-                .Message.ShouldBe(expectedMessage);
-
-            // 2. BlastCodec.TryDecompress
-            byte[] dest = new byte[1024];
-            Should.Throw<BlastException>(() => BlastCodec.TryDecompress(inputBytes, dest, out _, options))
-                .Message.ShouldBe(expectedMessage);
-
-            // 3. BlastCodec.Decompress (OperationStatus)
-            BlastCodec.Decompress(inputBytes, dest, out _, out _, options)
-                .ShouldBe(OperationStatus.InvalidData);
-
-            // 4. BlastDecoder.Decompress (sync)
-            using (var input = new MemoryStream(inputBytes, writable: false))
-            using (var output = new MemoryStream())
+            foreach (ApiKind api in AllApis)
             {
-                Should.Throw<BlastException>(() => new BlastDecoder(input, output, options).Decompress())
-                    .Message.ShouldBe(expectedMessage);
+                if (api == ApiKind.CodecOperationStatus)
+                {
+                    BlastCodec.Decompress(inputBytes, new byte[1024], out _, out _, options)
+                        .ShouldBe(OperationStatus.InvalidData);
+                    continue;
+                }
+
+                BlastException ex = await Should.ThrowAsync<BlastException>(() =>
+                    DecodeWithApiAsync(api, inputBytes, options, expectedLength: 1024, expectedConsumed: 0));
+                ex.Message.ShouldBe(expectedMessage, $"api={api}");
             }
 
-            // 5. BlastDecoder.DecompressAsync (async)
-            using (var input = new MemoryStream(inputBytes, writable: false))
-            using (var output = new MemoryStream())
-            {
-                (await Should.ThrowAsync<BlastException>(async () =>
-                    await new BlastDecoder(input, output, options).DecompressAsync()))
-                    .Message.ShouldBe(expectedMessage);
-            }
-
-            // 6. BlastDecompressionStream (sync, 1-byte source chunks and 1-byte reads)
+            // Also verify 1-byte source chunks and 1-byte reads on sync stream.
             using (var source = new ChunkedStream(inputBytes, maxReadSize: 1, yieldAsync: false))
             using (var stream = new BlastDecompressionStream(source, options))
             {
                 Should.Throw<BlastException>(() => ReadAllSync(stream, chunkSize: 1))
                     .Message.ShouldBe(expectedMessage);
             }
+        }
 
-            // 7. BlastDecompressionStream (async, small yielding source chunks)
-            using (var source = new ChunkedStream(inputBytes, maxReadSize: 3, yieldAsync: true))
-            await using (var stream = new BlastDecompressionStream(source, options))
+        private static byte[] DecodeCoreChunked(byte[] dbc, int inputChunk, int outputChunk, out int totalConsumed)
+        {
+            var core = BlastDecoderCore.Create(multiStream: false, allowMissingEndMarker: true);
+            var reader = DbcHeaderReader.Create();
+            try
             {
-                (await Should.ThrowAsync<BlastException>(async () => _ = await ReadAllAsync(stream, chunkSize: 16)))
-                    .Message.ShouldBe(expectedMessage);
+                using var output = new MemoryStream();
+                byte[] outSlice = new byte[outputChunk];
+                int inPos = 0;
+
+                while (true)
+                {
+                    int inCount = Math.Min(inputChunk, dbc.Length - inPos);
+                    bool isFinal = inPos + inCount >= dbc.Length;
+                    DecodeStatus status = reader.Decode(
+                        ref core,
+                        dbc.AsSpan(inPos, inCount),
+                        outSlice,
+                        out int consumed,
+                        out int written,
+                        isFinal);
+
+                    inPos += consumed;
+                    if (written > 0)
+                    {
+                        output.Write(outSlice, 0, written);
+                    }
+
+                    if (status == DecodeStatus.Done)
+                    {
+                        break;
+                    }
+
+                    status.ShouldNotBe(DecodeStatus.InvalidData);
+                }
+
+                totalConsumed = inPos;
+                return output.ToArray();
+            }
+            finally
+            {
+                core.Dispose();
             }
         }
 
@@ -524,11 +566,8 @@ namespace BlastTests
             var manifest = Manifest.Value;
             var entry = manifest.ById[caseId];
 
-            string dbcPath = Path.Combine(manifest.Directory, entry.Compressed);
-            string bodyPath = Path.Combine(manifest.Directory, entry.Expected!);
-
-            byte[] dbcBytes = File.ReadAllBytes(dbcPath);
-            byte[] bodyBytes = File.ReadAllBytes(bodyPath);
+            byte[] dbcBytes = File.ReadAllBytes(Path.Combine(manifest.Directory, entry.Compressed));
+            byte[] bodyBytes = File.ReadAllBytes(Path.Combine(manifest.Directory, entry.Expected!));
 
             int headerLength = dbcBytes[8] | (dbcBytes[9] << 8);
             byte[] expectedDbf = new byte[headerLength + bodyBytes.Length];
@@ -567,18 +606,17 @@ namespace BlastTests
         private static void AssertBytesEqual(byte[] expected, byte[] actual, string context)
         {
             actual.Length.ShouldBe(expected.Length, $"Output length mismatch for '{context}'");
-            for (int i = 0; i < expected.Length; i++)
+            if (!expected.AsSpan().SequenceEqual(actual))
             {
-                if (expected[i] != actual[i])
-                {
-                    Assert.Fail($"Output mismatch for '{context}' at byte offset {i}: expected 0x{expected[i]:X2}, actual 0x{actual[i]:X2}.");
-                }
+                int i = expected.AsSpan().CommonPrefixLength(actual);
+                Assert.Fail($"Output mismatch for '{context}' at byte offset {i}: expected 0x{expected[i]:X2}, actual 0x{actual[i]:X2}.");
             }
         }
 
         private static CorpusManifest LoadManifest()
         {
-            string corpusDir = GetCorpusDirectory();
+            string root = FindAncestorDirectory("Blast.sln");
+            string corpusDir = Path.Combine(root, "BlastTest", "test-data");
             string manifestPath = Path.Combine(corpusDir, "manifest.json");
             var entries = JsonSerializer.Deserialize<List<CorpusManifestEntry>>(
                 File.ReadAllText(manifestPath),
@@ -589,104 +627,23 @@ namespace BlastTests
                 throw new InvalidOperationException($"Corpus manifest '{manifestPath}' is empty or invalid.");
             }
 
-            var byId = entries.ToDictionary(e => e.Id, StringComparer.Ordinal);
-            return new CorpusManifest(corpusDir, entries, byId);
+            return new CorpusManifest(corpusDir, entries, entries.ToDictionary(e => e.Id, StringComparer.Ordinal));
         }
 
-        private static string GetCorpusDirectory()
+        private static string FindAncestorDirectory(string markerFile)
         {
             string assemblyDir = Path.GetDirectoryName(Assembly.GetExecutingAssembly().Location)
                 ?? throw new InvalidOperationException("Unable to determine test assembly location.");
 
-            var dir = new DirectoryInfo(assemblyDir);
-            while (dir is not null)
+            for (var dir = new DirectoryInfo(assemblyDir); dir is not null; dir = dir.Parent)
             {
-                string candidate = Path.Combine(dir.FullName, "test-data");
-                if (File.Exists(Path.Combine(candidate, "manifest.json")))
-                {
-                    return candidate;
-                }
-
-                string siblingCandidate = Path.Combine(dir.FullName, "BlastTest", "test-data");
-                if (File.Exists(Path.Combine(siblingCandidate, "manifest.json")))
-                {
-                    return siblingCandidate;
-                }
-
-                dir = dir.Parent;
-            }
-
-            throw new DirectoryNotFoundException("Corpus directory 'test-data' with manifest.json not found.");
-        }
-
-        private static string GetRepositoryRoot()
-        {
-            string assemblyDir = Path.GetDirectoryName(Assembly.GetExecutingAssembly().Location)
-                ?? throw new InvalidOperationException("Unable to determine test assembly location.");
-
-            var dir = new DirectoryInfo(assemblyDir);
-            while (dir is not null)
-            {
-                if (File.Exists(Path.Combine(dir.FullName, "Blast.sln")) &&
-                    Directory.Exists(Path.Combine(dir.FullName, "Blast", "Modern")))
+                if (File.Exists(Path.Combine(dir.FullName, markerFile)))
                 {
                     return dir.FullName;
                 }
-
-                dir = dir.Parent;
             }
 
-            throw new DirectoryNotFoundException("Repository root containing Blast.sln not found.");
-        }
-
-        private static string StripCommentsAndStrings(string source)
-        {
-            var sb = new StringBuilder(source.Length);
-            int i = 0;
-            while (i < source.Length)
-            {
-                if (i + 1 < source.Length && source[i] == '/' && source[i + 1] == '/')
-                {
-                    while (i < source.Length && source[i] != '\n')
-                    {
-                        i++;
-                    }
-                }
-                else if (i + 1 < source.Length && source[i] == '/' && source[i + 1] == '*')
-                {
-                    i += 2;
-                    while (i + 1 < source.Length && !(source[i] == '*' && source[i + 1] == '/'))
-                    {
-                        i++;
-                    }
-
-                    i += 2;
-                }
-                else if (source[i] == '"')
-                {
-                    sb.Append(' ');
-                    i++;
-                    while (i < source.Length && source[i] != '"')
-                    {
-                        if (source[i] == '\\' && i + 1 < source.Length)
-                        {
-                            i += 2;
-                        }
-                        else
-                        {
-                            i++;
-                        }
-                    }
-
-                    i++;
-                }
-                else
-                {
-                    sb.Append(source[i++]);
-                }
-            }
-
-            return sb.ToString();
+            throw new DirectoryNotFoundException($"Ancestor directory containing '{markerFile}' not found.");
         }
 
         private sealed record CorpusManifest(
@@ -735,13 +692,12 @@ namespace BlastTests
 
             public override int Read(byte[] buffer, int offset, int count)
             {
-                int remaining = _data.Length - _pos;
-                if (remaining == 0)
+                int toCopy = Math.Min(_data.Length - _pos, Math.Min(count, _maxReadSize));
+                if (toCopy == 0)
                 {
                     return 0;
                 }
 
-                int toCopy = Math.Min(remaining, Math.Min(count, _maxReadSize));
                 Buffer.BlockCopy(_data, _pos, buffer, offset, toCopy);
                 _pos += toCopy;
                 return toCopy;
@@ -752,21 +708,9 @@ namespace BlastTests
                 System.Threading.CancellationToken cancellationToken = default)
             {
                 cancellationToken.ThrowIfCancellationRequested();
-                if (_yieldAsync)
-                {
-                    return ReadYieldAsync(buffer, cancellationToken);
-                }
-
-                int remaining = _data.Length - _pos;
-                if (remaining == 0)
-                {
-                    return new ValueTask<int>(0);
-                }
-
-                int toCopy = Math.Min(remaining, Math.Min(buffer.Length, _maxReadSize));
-                _data.AsSpan(_pos, toCopy).CopyTo(buffer.Span);
-                _pos += toCopy;
-                return new ValueTask<int>(toCopy);
+                return _yieldAsync
+                    ? ReadYieldAsync(buffer, cancellationToken)
+                    : new ValueTask<int>(ReadIntoSpan(buffer.Span));
             }
 
             private async ValueTask<int> ReadYieldAsync(
@@ -775,15 +719,18 @@ namespace BlastTests
             {
                 await Task.Yield();
                 cancellationToken.ThrowIfCancellationRequested();
+                return ReadIntoSpan(buffer.Span);
+            }
 
-                int remaining = _data.Length - _pos;
-                if (remaining == 0)
+            private int ReadIntoSpan(Span<byte> destination)
+            {
+                int toCopy = Math.Min(_data.Length - _pos, Math.Min(destination.Length, _maxReadSize));
+                if (toCopy == 0)
                 {
                     return 0;
                 }
 
-                int toCopy = Math.Min(remaining, Math.Min(buffer.Length, _maxReadSize));
-                _data.AsSpan(_pos, toCopy).CopyTo(buffer.Span);
+                _data.AsSpan(_pos, toCopy).CopyTo(destination);
                 _pos += toCopy;
                 return toCopy;
             }
