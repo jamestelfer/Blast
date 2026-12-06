@@ -106,6 +106,11 @@ namespace BlastTests
             byte[] binarySingle = { 0x00, 0x04, 0x82, 0x00 };
             Decompress(binarySingle).ShouldBe(Encoding.ASCII.GetBytes("A"));
 
+            // Binary literals 'A' and 0x00 (18 bits) + 6 zero padding bits:
+            // the all-zero literal spans a byte boundary and must not be dropped.
+            byte[] binaryWithZeroLiteral = { 0x00, 0x04, 0x82, 0x00, 0x00 };
+            Decompress(binaryWithZeroLiteral).ShouldBe(new byte[] { (byte)'A', 0x00 });
+
             // Example stream "AIAIAIAIAIAIA" with end marker removed: 1 trailing zero bit.
             byte[] binaryCopy = { 0x00, 0x04, 0x82, 0x24, 0x25, 0x0f };
             Decompress(binaryCopy).ShouldBe(Encoding.ASCII.GetBytes("AIAIAIAIAIAIA"));
@@ -113,6 +118,30 @@ namespace BlastTests
             // Specification vector V10 ("hello hello") in ASCII mode with end marker removed: 2 trailing zero bits.
             byte[] asciiStream = { 0x01, 0x04, 0x14, 0xdb, 0x34, 0x75, 0xdf, 0x17 };
             Decompress(asciiStream).ShouldBe(Encoding.ASCII.GetBytes("hello hello"));
+
+            // ASCII literal 0x20 (5 bits) + 0xFF (14 zero bits) + 5 zero padding bits:
+            // the all-zero 0xFF literal spans two bytes and must not be dropped.
+            byte[] asciiWithAllZeroLiteral = { 0x01, 0x04, 0x1e, 0x00, 0x00 };
+            Decompress(asciiWithAllZeroLiteral).ShouldBe(new byte[] { 0x20, 0xff });
+        }
+
+        [Fact]
+        public void stream_without_end_marker_after_terminated_stream_succeeds()
+        {
+            byte[] terminated = { 0x00, 0x04, 0x82, 0x24, 0x25, 0x8f, 0x80, 0x7f };
+            byte[] unterminated = { 0x00, 0x04, 0x82, 0x00 };
+
+            Decompress(terminated.Concat(unterminated).ToArray())
+                .ShouldBe(Encoding.ASCII.GetBytes("AIAIAIAIAIAIAA"));
+        }
+
+        [Fact]
+        public void stream_truncated_mid_all_zero_symbol_across_byte_boundary_fails()
+        {
+            // ASCII literal 0x20 (5 bits) followed by 11 zero bits of a truncated 14-bit 0xFF literal.
+            byte[] truncatedAscii = { 0x01, 0x04, 0x1e, 0x00 };
+            var ex = Should.Throw<BlastException>(() => Decompress(truncatedAscii));
+            ex.Message.ShouldBe(BlastException.OutOfInputMessage);
         }
 
         [Fact]
@@ -174,6 +203,7 @@ namespace BlastTests
             if (entry.ExpectedError is not null)
             {
                 entry.Expected.ShouldBeNull($"Error case '{entry.Id}' must not specify an expected output file");
+                entry.ExpectedLength.ShouldBeNull($"Error case '{entry.Id}' must not specify expectedLength");
 
                 var ex = Should.Throw<BlastException>(() => Decompress(compressed, offset));
                 ex.Message.ShouldBe(entry.ExpectedError);
@@ -188,10 +218,13 @@ namespace BlastTests
                 byte[] expected = File.ReadAllBytes(expectedPath);
                 if (entry.ExpectedLength.HasValue)
                 {
+                    entry.ExpectedLength.Value.ShouldBeGreaterThanOrEqualTo(
+                        0,
+                        $"expectedLength for '{entry.Id}' must be non-negative");
                     expected.Length.ShouldBeGreaterThanOrEqualTo(
                         entry.ExpectedLength.Value,
                         $"Expected output file '{expectedPath}' is shorter than expectedLength {entry.ExpectedLength.Value}");
-                    expected = expected.Take(entry.ExpectedLength.Value).ToArray();
+                    expected = expected.AsSpan(0, entry.ExpectedLength.Value).ToArray();
                 }
 
                 byte[] actual = Decompress(compressed, offset);

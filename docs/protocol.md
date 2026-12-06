@@ -472,6 +472,9 @@ These points describe behaviour specific to this implementation, or easily overl
 - **Truncated streams.**
   A stream that omits the end-of-stream marker is accepted as complete when input runs out at a symbol boundary and any remaining bits in the final byte are zero.
   This handles streams from producers that omit the marker, and matches decoders such as BlastNative.
+  No complete symbol can be dropped by this check: copy tokens begin with a `1` flag bit, binary literals are 9 bits long, and the only all-zero ASCII literal is `0xFF` (14 zero bits including its `0` flag bit), so no complete symbol can fit inside the 1–7 trailing zero bits of a final byte.
+  The trade-off is that a stream truncated mid-symbol cannot be distinguished from clean zero padding if every bit of the truncated symbol before the cut was `0` and fewer than 8 bits of that symbol remained in the final byte (for example, a binary literal `0x00` or ASCII literal `0xFF` cut after 1–7 zero bits).
+  Where an all-zero truncated symbol extends into a further byte (8 or more zero bits), unread input remains and the decoder still fails.
   Input that runs out mid-symbol, in the header, or with non-zero bits left in the final byte still raises "Ran out of input before completing decompression".
   Note that a stream without an end-of-stream marker cannot be concatenated with another stream: any following bytes are decoded as tokens of the current stream rather than a new header.
 - **Independent windows.**
