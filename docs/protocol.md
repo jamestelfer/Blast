@@ -23,9 +23,10 @@ Where it differs from Mark Adler's `blast.c` reference (`Blast/reference-code/bl
 12. [Huffman decoding procedure](#huffman-decoding-procedure)
 13. [Decoder algorithm](#decoder-algorithm)
 14. [Errors](#errors)
-15. [Implementation behaviour](#implementation-behaviour)
-16. [Worked example](#worked-example)
-17. [Appendix A: literal code table](#appendix-a-literal-code-table)
+15. [DATASUS `.dbc` framing (`net10.0`)](#datasus-dbc-framing-net100)
+16. [Implementation behaviour](#implementation-behaviour)
+17. [Worked example](#worked-example)
+18. [Appendix A: literal code table](#appendix-a-literal-code-table)
 
 ## Overview
 
@@ -418,6 +419,31 @@ Write failures on the destination stream propagate as the stream's own exception
 
 When `Decode` returns `DecodeStatus.InvalidData`, `bytesWritten` includes every complete symbol decoded prior to the error, and `BlastDecoder.Decompress()` writes those bytes to the destination stream before throwing `BlastException`.
 The destination therefore holds every byte decoded before the error.
+
+## DATASUS `.dbc` framing (`net10.0`)
+
+In the `net10.0` build, setting `BlastDecompressOptions.InputFormat = BlastInputFormat.DatasusDbc` enables direct conversion of DATASUS `.dbc` containers to complete `.dbf` output through `BlastDecoder` (sync and async), `BlastDecompressionStream` (sync and async), and `BlastCodec` (`Decompress`, `TryDecompress`, and the `OperationStatus` overload).
+
+```
+dbc := dbf-header[0..H) crc[0..4) stream [ trailing-bytes ]
+dbf := dbf-header[0..H) decoded-body
+```
+
+Framing is handled by the internal, resumable, exception-free `DbcHeaderReader` state machine (`Blast/Modern/DbcHeaderReader.cs`):
+
+1. **Read prefix (`ReadPrefix`).** Reads the first 10 bytes and parses the unsigned 16-bit little-endian DBF header length `H = byte[8] | (byte[9] << 8)`. Fewer than 10 bytes before EOF reports a truncated header; `H < 32` reports an invalid header length (32 bytes is the minimum DBF header size).
+2. **Copy header (`CopyHeader`).** Copies all `H` unmodified DBF header bytes directly to the output. For `BlastCodec.TryDecompress` and the `OperationStatus` overload, these `H` bytes count towards `bytesWritten`. Reaching EOF before `H` bytes are available reports a truncated header.
+3. **Skip CRC (`SkipCrc`).** Consumes and discards the 4-byte CRC immediately following the DBF header without validating it, matching `read.dbc`'s `dbc2dbf`. Reaching EOF before all 4 CRC bytes are read reports a truncated CRC.
+4. **Decode payload (`DecodePayload`).** Hands remaining input bytes to `BlastDecoderCore` configured for a single stream (`multiStream = false`, ignoring `AllowConcatenatedStreams`). `AllowMissingEndMarker` continues to apply to the embedded stream. Any trailing bytes after the end of the single implode stream are ignored (matching `dbc2dbf`), and `bytesConsumed` in the `OperationStatus` overload stops at the exact end of the single stream.
+
+Framing errors report `OperationStatus.InvalidData` from the `OperationStatus` overload and throw `BlastException` from all throwing APIs:
+
+| `DbcErrorReason` | `BlastException` message | Cause |
+|---|---|---|
+| `TruncatedHeader` | `DATASUS .dbc header is truncated` | Fewer than 10 bytes before EOF, or EOF reached before `H` header bytes |
+| `InvalidHeaderLength` | `DATASUS .dbc header length is less than 32 bytes` | Little-endian header length `H` at bytes 8–9 is smaller than 32 |
+| `TruncatedCrc` | `DATASUS .dbc CRC is truncated` | EOF reached before all 4 CRC bytes following the header |
+| `EmptyPayload` | `Ran out of input before completing decompression` | Input ended immediately after the 4-byte CRC with no implode stream |
 
 ## Implementation behaviour
 

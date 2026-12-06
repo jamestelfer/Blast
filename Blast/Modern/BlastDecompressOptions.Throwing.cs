@@ -23,7 +23,10 @@ namespace Blast
                 return effective;
             }
 
-            throw new ArgumentException("Decompression options are invalid.", paramName);
+            throw new ArgumentOutOfRangeException(
+                paramName,
+                options!.InputFormat,
+                "Unsupported BlastInputFormat value.");
         }
     }
 }

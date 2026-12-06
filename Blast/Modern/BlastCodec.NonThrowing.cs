@@ -30,17 +30,28 @@ namespace Blast
                 return false;
             }
 
+            bool useDbc = effective.InputFormat == BlastInputFormat.DatasusDbc;
+
             BlastDecoderCore core = BlastDecoderCore.Create(
                 window: null,
-                multiStream: effective.AllowConcatenatedStreams,
+                multiStream: useDbc ? false : effective.AllowConcatenatedStreams,
                 allowMissingEndMarker: effective.AllowMissingEndMarker);
+            DbcHeaderReader dbc = useDbc ? DbcHeaderReader.Create() : default;
 
-            DecodeStatus status = core.Decode(
-                source,
-                destination,
-                out _,
-                out int written,
-                isFinalBlock: true);
+            DecodeStatus status = useDbc
+                ? dbc.Decode(
+                    ref core,
+                    source,
+                    destination,
+                    out _,
+                    out int written,
+                    isFinalBlock: true)
+                : core.Decode(
+                    source,
+                    destination,
+                    out _,
+                    out written,
+                    isFinalBlock: true);
 
             core.Dispose();
 
@@ -75,17 +86,28 @@ namespace Blast
                 return OperationStatus.InvalidData;
             }
 
+            bool useDbc = effective.InputFormat == BlastInputFormat.DatasusDbc;
+
             BlastDecoderCore core = BlastDecoderCore.Create(
                 window: null,
-                multiStream: effective.AllowConcatenatedStreams,
+                multiStream: useDbc ? false : effective.AllowConcatenatedStreams,
                 allowMissingEndMarker: effective.AllowMissingEndMarker);
+            DbcHeaderReader dbc = useDbc ? DbcHeaderReader.Create() : default;
 
-            DecodeStatus status = core.Decode(
-                source,
-                destination,
-                out bytesConsumed,
-                out bytesWritten,
-                isFinalBlock: true);
+            DecodeStatus status = useDbc
+                ? dbc.Decode(
+                    ref core,
+                    source,
+                    destination,
+                    out bytesConsumed,
+                    out bytesWritten,
+                    isFinalBlock: true)
+                : core.Decode(
+                    source,
+                    destination,
+                    out bytesConsumed,
+                    out bytesWritten,
+                    isFinalBlock: true);
 
             core.Dispose();
 

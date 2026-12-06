@@ -33,7 +33,8 @@ The `Blast` package multi-targets `netstandard2.0` and `net10.0`:
 
 - **`net10.0`**: .NET 10 and later (no external dependencies) — includes the compatible
   `BlastDecoder` / `BlastException` API plus asynchronous decoding, `BlastDecompressionStream`,
-  `BlastCodec`, and `BlastDecompressOptions`
+  `BlastCodec`, `BlastDecompressOptions`, and direct DATASUS `.dbc` decoding via
+  `BlastInputFormat.DatasusDbc`
 - **`netstandard2.0`**: .NET Framework 4.6.1+, .NET Core 2.0+, and other .NET Standard 2.0-compatible
   runtimes (depends on `System.Memory`) — exposes the compatible `BlastDecoder` / `BlastException` API
 
@@ -116,6 +117,48 @@ All throwing APIs (`BlastDecoder`, `BlastDecompressionStream`, and
 `BlastCodec.Decompress(ReadOnlySpan<byte>)`) report malformed compressed data via
 `BlastException`. `BlastCodec.TryDecompress` and the `OperationStatus`-returning
 `BlastCodec.Decompress` overload never throw.
+
+### DATASUS `.dbc` files (`net10.0`)
+
+DATASUS `.dbc` files wrap a single PKWare DCL implode stream with a standard DBF header
+(`H` bytes, where `H` is stored as a little-endian unsigned 16-bit integer at bytes 8–9)
+followed by a 4-byte CRC. Setting `InputFormat = BlastInputFormat.DatasusDbc` decodes a
+`.dbc` file directly to a complete `.dbf` file with no preprocessing:
+
+```csharp
+using Blast;
+
+var dbcOptions = new BlastDecompressOptions
+{
+    InputFormat = BlastInputFormat.DatasusDbc
+};
+
+// Stream-to-stream (sync or async)
+await new BlastDecoder(dbcStream, dbfStream, dbcOptions).DecompressAsync(cancellationToken);
+
+// Readable stream
+await using (var dbfReader = new BlastDecompressionStream(dbcStream, dbcOptions, leaveOpen: true))
+{
+    await dbfReader.CopyToAsync(dbfStream, cancellationToken);
+}
+
+// In-memory
+byte[] dbfBytes = BlastCodec.Decompress(dbcSpan, dbcOptions);
+```
+
+When `InputFormat` is `BlastInputFormat.DatasusDbc`:
+
+- The unmodified `H`-byte DBF header is copied to the start of the output, followed by the
+  decompressed body. For `BlastCodec.TryDecompress` and the `OperationStatus` overload, the
+  copied header bytes count towards `bytesWritten`.
+- The 4-byte CRC between the header and payload is skipped without validation, matching
+  `read.dbc`'s `dbc2dbf`.
+- Exactly one implode stream is decoded (`AllowConcatenatedStreams` is ignored), and any
+  trailing bytes after the end of that stream are ignored, matching `dbc2dbf`.
+- Malformed or truncated `.dbc` framing (fewer than 10 bytes, `H < 32`, header truncated
+  before `H` bytes, or CRC truncated before 4 bytes) throws `BlastException` from the
+  throwing APIs and returns `OperationStatus.InvalidData` from the `OperationStatus`
+  overload.
 
 ## Variations from `blast.c`
 

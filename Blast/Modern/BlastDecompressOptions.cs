@@ -6,6 +6,24 @@
 namespace Blast
 {
     /// <summary>
+    /// Selects the container framing expected by the decompressor.
+    /// </summary>
+    public enum BlastInputFormat
+    {
+        /// <summary>
+        /// Raw PKWare DCL implode stream (or concatenated streams).
+        /// </summary>
+        Raw = 0,
+
+        /// <summary>
+        /// DATASUS <c>.dbc</c> container: a DBF header of <c>H</c> bytes (little-endian 16-bit
+        /// length at bytes 8–9), a 4-byte CRC (skipped), and one PKWare DCL implode stream.
+        /// Output begins with the unmodified DBF header followed by the decompressed body.
+        /// </summary>
+        DatasusDbc = 1
+    }
+
+    /// <summary>
     /// Options controlling PKWare DCL implode decompression behaviour.
     /// </summary>
     public sealed partial class BlastDecompressOptions
@@ -16,8 +34,14 @@ namespace Blast
         public static BlastDecompressOptions Default { get; } = new BlastDecompressOptions();
 
         /// <summary>
+        /// Gets the input container framing. Defaults to <see cref="BlastInputFormat.Raw"/>.
+        /// </summary>
+        public BlastInputFormat InputFormat { get; init; } = BlastInputFormat.Raw;
+
+        /// <summary>
         /// Gets a value indicating whether decoding continues across concatenated implode
-        /// streams until input ends. Defaults to <c>true</c>.
+        /// streams until input ends. Defaults to <c>true</c>. Ignored (treated as a single
+        /// stream) when <see cref="InputFormat"/> is <see cref="BlastInputFormat.DatasusDbc"/>.
         /// </summary>
         public bool AllowConcatenatedStreams { get; init; } = true;
 
@@ -56,10 +80,7 @@ namespace Blast
         /// </summary>
         internal bool TryValidate()
         {
-            // All currently defined options are booleans and therefore valid; future option
-            // properties (such as BlastInputFormat) add their non-throwing checks here so
-            // ValidateOrDefault and TryValidate stay in lockstep.
-            return true;
+            return InputFormat == BlastInputFormat.Raw || InputFormat == BlastInputFormat.DatasusDbc;
         }
     }
 }

@@ -44,7 +44,8 @@ namespace BlastTests
                 "Blast.BlastDecoder",
                 "Blast.BlastDecompressOptions",
                 "Blast.BlastDecompressionStream",
-                "Blast.BlastException"
+                "Blast.BlastException",
+                "Blast.BlastInputFormat"
             };
 #endif
 
@@ -122,6 +123,27 @@ namespace BlastTests
 
 #if !BLAST_NETSTANDARD20
         [Fact]
+        public void blast_input_format_public_surface_is_pinned()
+        {
+            Type type = typeof(BlastInputFormat);
+            type.Namespace.ShouldBe("Blast");
+            type.IsPublic.ShouldBeTrue();
+            type.IsEnum.ShouldBeTrue();
+            Enum.GetUnderlyingType(type).ShouldBe(typeof(int));
+
+            string[] members = Enum.GetNames(type)
+                .Select(name => $"{name} = {Convert.ToInt32(Enum.Parse(type, name), CultureInfo.InvariantCulture)}")
+                .OrderBy(s => s, StringComparer.Ordinal)
+                .ToArray();
+
+            members.ShouldBe(new[]
+            {
+                "DatasusDbc = 1",
+                "Raw = 0"
+            });
+        }
+
+        [Fact]
         public void blast_decompress_options_public_surface_is_pinned()
         {
             AssertPublicSurface(
@@ -132,10 +154,12 @@ namespace BlastTests
                 expectedMembers: new[]
                 {
                     "ctor public .ctor()",
+                    "method public Blast.BlastInputFormat get_InputFormat()",
                     "method public System.Boolean get_AllowConcatenatedStreams()",
                     "method public System.Boolean get_AllowMissingEndMarker()",
                     "method public System.Void set_AllowConcatenatedStreams(System.Boolean value)",
                     "method public System.Void set_AllowMissingEndMarker(System.Boolean value)",
+                    "method public System.Void set_InputFormat(Blast.BlastInputFormat value)",
                     "method public static Blast.BlastDecompressOptions get_Default()"
                 });
         }
@@ -217,6 +241,10 @@ namespace BlastTests
             typeof(DecodeStatus).IsNotPublic.ShouldBeTrue();
             typeof(BlastErrorReason).IsNotPublic.ShouldBeTrue();
             typeof(HuffmanTables).IsNotPublic.ShouldBeTrue();
+#if !BLAST_NETSTANDARD20
+            typeof(DbcHeaderReader).IsNotPublic.ShouldBeTrue();
+            typeof(DbcErrorReason).IsNotPublic.ShouldBeTrue();
+#endif
         }
 
         [Fact]
