@@ -65,7 +65,11 @@ namespace Blast.Core
             bool allowMissingEndMarker = true)
         {
             BlastDecoderCore core = default;
-            core._window = window;
+            if (window != null && window.Length >= MaxWindow)
+            {
+                core._window = window;
+            }
+
             core._ownsWindow = false;
             core._multiStream = multiStream;
             core._allowMissingEndMarker = allowMissingEndMarker;
@@ -74,17 +78,19 @@ namespace Blast.Core
         }
 
         /// <summary>
-        /// Returns any internally rented history buffer to <see cref="ArrayPool{T}.Shared"/>.
-        /// Safe to call multiple times or when a caller-owned window was supplied.
+        /// Returns any internally rented history buffer to <see cref="ArrayPool{T}.Shared"/>
+        /// and clears the core's window reference. Safe to call multiple times or when a
+        /// caller-owned window was supplied.
         /// </summary>
         public void Dispose()
         {
             if (_ownsWindow && _window != null)
             {
                 ArrayPool<byte>.Shared.Return(_window, clearArray: false);
-                _window = null;
                 _ownsWindow = false;
             }
+
+            _window = null;
         }
 
         /// <summary>
@@ -468,7 +474,7 @@ namespace Blast.Core
                         {
                             // Not enough bits for a binary literal (1 flag + 8 value bits).
                             CommitWindow(output, streamOutStart, outPos, streamOutCount);
-                            return HandleInsufficientBitsAtSymbolBoundary(bitBuf, bitCount, isFinalBlock);
+                            return HandleInsufficientBits(bitBuf, bitCount, isFinalBlock, allowZeroPadding: true);
                         }
 
                         if (outPos >= outLen)
@@ -498,7 +504,7 @@ namespace Blast.Core
                         if (availAfterFlag < 4)
                         {
                             CommitWindow(output, streamOutStart, outPos, streamOutCount);
-                            return HandleInsufficientBitsAtSymbolBoundary(bitBuf, bitCount, isFinalBlock);
+                            return HandleInsufficientBits(bitBuf, bitCount, isFinalBlock, allowZeroPadding: true);
                         }
 
                         ulong shifted = bitBuf >> 1;
@@ -509,7 +515,7 @@ namespace Blast.Core
                         if (availAfterFlag < codeLen)
                         {
                             CommitWindow(output, streamOutStart, outPos, streamOutCount);
-                            return HandleInsufficientBitsAtSymbolBoundary(bitBuf, bitCount, isFinalBlock);
+                            return HandleInsufficientBits(bitBuf, bitCount, isFinalBlock, allowZeroPadding: true);
                         }
 
                         if (outPos >= outLen)
@@ -539,7 +545,7 @@ namespace Blast.Core
                     if (availAfterFlag < 2)
                     {
                         CommitWindow(output, streamOutStart, outPos, streamOutCount);
-                        return HandleInsufficientBitsForCopy(bitBuf, bitCount, isFinalBlock);
+                        return HandleInsufficientBits(bitBuf, bitCount, isFinalBlock, allowZeroPadding: false);
                     }
 
                     ulong copyBits = bitBuf >> 1;
@@ -552,7 +558,7 @@ namespace Blast.Core
                     if (availAfterFlag < lenCodeBits || availAfterFlag < lenTotalBits)
                     {
                         CommitWindow(output, streamOutStart, outPos, streamOutCount);
-                        return HandleInsufficientBitsForCopy(bitBuf, bitCount, isFinalBlock);
+                        return HandleInsufficientBits(bitBuf, bitCount, isFinalBlock, allowZeroPadding: false);
                     }
 
                     int copyLength = (int)(lenEntry >> 16);
@@ -563,16 +569,7 @@ namespace Blast.Core
 
                     if (copyLength == EndOfStreamLength)
                     {
-                        bitBuf >>= lenTotalBits + 1;
-                        bitCount -= lenTotalBits + 1;
-
-                        // Rewind whole prefetched bytes back into input and discard intra-byte padding.
-                        inPos -= bitCount >> 3;
-                        _bitBuffer = 0;
-                        _bitCount = 0;
-                        _windowPos = 0;
-                        _streamOutputCount = 0;
-                        _phase = DecoderPhase.StreamBoundary;
+                        FinishStreamAtEndMarker(bitCount - (lenTotalBits + 1), ref inPos);
                         return DecodeStatus.Done;
                     }
 
@@ -580,7 +577,7 @@ namespace Blast.Core
                     if (availAfterLen < 2)
                     {
                         CommitWindow(output, streamOutStart, outPos, streamOutCount);
-                        return HandleInsufficientBitsForCopy(bitBuf, bitCount, isFinalBlock);
+                        return HandleInsufficientBits(bitBuf, bitCount, isFinalBlock, allowZeroPadding: false);
                     }
 
                     ulong distBitsView = copyBits >> lenTotalBits;
@@ -593,7 +590,7 @@ namespace Blast.Core
                     if (availAfterLen < distCodeBits || availAfterLen < distTotalBits)
                     {
                         CommitWindow(output, streamOutStart, outPos, streamOutCount);
-                        return HandleInsufficientBitsForCopy(bitBuf, bitCount, isFinalBlock);
+                        return HandleInsufficientBits(bitBuf, bitCount, isFinalBlock, allowZeroPadding: false);
                     }
 
                     int extraDistMask = copyLength == 2 ? 3 : dictMask;
@@ -619,7 +616,7 @@ namespace Blast.Core
                         return DecodeStatus.OutputFull;
                     }
 
-                    // Consume the entire copy token now that we know it is valid and at least 1 byte fits.
+                    // Consume the entire copy token now that it is valid and at least 1 byte fits.
                     int totalTokenBits = 1 + lenTotalBits + distTotalBits;
                     bitBuf >>= totalTokenBits;
                     bitCount -= totalTokenBits;
@@ -699,16 +696,7 @@ namespace Blast.Core
 
             if (copyLength == EndOfStreamLength)
             {
-                bitBuf >>= lenTotalBits + 1;
-                bitCount -= lenTotalBits + 1;
-
-                // Rewind whole prefetched bytes back into input and discard intra-byte padding.
-                inPos -= bitCount >> 3;
-                _bitBuffer = 0;
-                _bitCount = 0;
-                _windowPos = 0;
-                _streamOutputCount = 0;
-                _phase = DecoderPhase.StreamBoundary;
+                FinishStreamAtEndMarker(bitCount - (lenTotalBits + 1), ref inPos);
                 exitStatus = DecodeStatus.Done;
                 return true;
             }
@@ -754,14 +742,32 @@ namespace Blast.Core
         }
 
         /// <summary>
+        /// Completes the active stream at an end-of-stream marker: rewinds any whole prefetched
+        /// bytes back into <paramref name="inPos"/>, discards intra-byte padding bits, and resets
+        /// per-stream window state.
+        /// </summary>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private void FinishStreamAtEndMarker(int remainingBits, ref int inPos)
+        {
+            int wholeBytes = remainingBits >> 3;
+            inPos -= wholeBytes <= inPos ? wholeBytes : inPos;
+            _bitBuffer = 0;
+            _bitCount = 0;
+            _windowPos = 0;
+            _streamOutputCount = 0;
+            _phase = DecoderPhase.StreamBoundary;
+        }
+
+        /// <summary>
         /// Handles input exhaustion at a symbol boundary where the next token starts with flag 0
         /// (a literal) and fewer bits remain than required to complete the symbol.
         /// Implements #20 missing end-marker rules when <paramref name="isFinalBlock"/> is true.
         /// </summary>
-        private DecodeStatus HandleInsufficientBitsAtSymbolBoundary(
+        private DecodeStatus HandleInsufficientBits(
             ulong bitBuf,
             int bitCount,
-            bool isFinalBlock)
+            bool isFinalBlock,
+            bool allowZeroPadding)
         {
             _bitBuffer = bitBuf;
             _bitCount = bitCount;
@@ -775,7 +781,7 @@ namespace Blast.Core
             // constitute clean zero padding when missing end markers are permitted.
             // If bitCount >= 8, an unconsumed whole byte was present (e.g., header + 0x00),
             // which is a truncated all-zero symbol and must fail.
-            if (_allowMissingEndMarker && bitCount <= 7 && bitBuf == 0UL)
+            if (allowZeroPadding && _allowMissingEndMarker && bitCount <= 7 && bitBuf == 0UL)
             {
                 _bitBuffer = 0;
                 _bitCount = 0;
@@ -790,36 +796,15 @@ namespace Blast.Core
             return DecodeStatus.InvalidData;
         }
 
-        /// <summary>
-        /// Handles input exhaustion while attempting to read a copy/end-of-stream token
-        /// (which begins with a non-zero 1 flag bit, so can never be clean zero padding).
-        /// </summary>
-        private DecodeStatus HandleInsufficientBitsForCopy(
-            ulong bitBuf,
-            int bitCount,
-            bool isFinalBlock)
-        {
-            _bitBuffer = bitBuf;
-            _bitCount = bitCount;
-
-            if (!isFinalBlock)
-            {
-                return DecodeStatus.NeedMoreInput;
-            }
-
-            _error = BlastErrorReason.UnexpectedEndOfInput;
-            _phase = DecoderPhase.Faulted;
-            return DecodeStatus.InvalidData;
-        }
-
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         private static void RewindWholeBytes(ref ulong bitBuf, ref int bitCount, ref int inPos)
         {
             int wholeBytes = bitCount >> 3;
-            if (wholeBytes > 0 && wholeBytes <= inPos)
+            int rewind = wholeBytes <= inPos ? wholeBytes : inPos;
+            if (rewind > 0)
             {
-                inPos -= wholeBytes;
-                bitCount &= 7;
+                inPos -= rewind;
+                bitCount -= rewind << 3;
                 bitBuf &= (1UL << bitCount) - 1UL;
             }
         }
@@ -962,44 +947,8 @@ namespace Blast.Core
             int distance,
             int length)
         {
-            int currentSpanBytes = outPos - streamOutStart;
-            if (distance <= currentSpanBytes)
-            {
-                int srcPos = outPos - distance;
-                if (distance == 1)
-                {
-                    output.Slice(outPos, length).Fill(output[srcPos]);
-                    outPos += length;
-                    return;
-                }
-
-                if (distance >= length)
-                {
-                    output.Slice(srcPos, length).CopyTo(output.Slice(outPos, length));
-                    outPos += length;
-                    return;
-                }
-
-                // Overlapping copy within output span.
-                output.Slice(srcPos, distance).CopyTo(output.Slice(outPos, distance));
-                int dstStart = outPos;
-                int copied = distance;
-                outPos += distance;
-                int remaining = length - distance;
-
-                while (remaining > 0)
-                {
-                    int chunk = copied <= remaining ? copied : remaining;
-                    output.Slice(dstStart, chunk).CopyTo(output.Slice(outPos, chunk));
-                    outPos += chunk;
-                    copied += chunk;
-                    remaining -= chunk;
-                }
-
-                return;
-            }
-
-            CopyFromWindowAndOutput(output, ref outPos, streamOutStart, distance, length);
+            ref byte outBase = ref MemoryMarshal.GetReference(output);
+            CopyToOutputFast(output, ref outBase, ref outPos, streamOutStart, distance, length);
         }
 
         private void CopyFromWindowAndOutput(

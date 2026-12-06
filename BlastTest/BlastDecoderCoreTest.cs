@@ -308,6 +308,458 @@ namespace BlastTests
             }
         }
 
+        [Fact]
+        public void core_rewinds_prefetched_bytes_accurately_across_all_end_marker_bit_offsets()
+        {
+            // Verify hot-loop and tail-loop end-of-stream rewind when EOS finishes at every bit offset 0..7
+            // and is followed immediately by trailing bytes (single-stream) or another stream (multi-stream).
+            byte[] trailing = { 0xDE, 0xAD, 0xBE, 0xEF, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66 };
+
+            for (int litCount = 0; litCount < 24; litCount++)
+            {
+                byte[] stream = BuildBinaryLiteralStreamWithEos(litCount, nonZeroPadding: (litCount & 1) != 0);
+                byte[] combined = stream.Concat(trailing).ToArray();
+
+                // Single-stream: must stop at exact stream.Length with zero over-consumption.
+                var single = BlastDecoderCore.Create(multiStream: false, allowMissingEndMarker: true);
+                try
+                {
+                    byte[] output = new byte[litCount + 1024];
+                    DecodeStatus status = single.Decode(combined, output, out int consumed, out int written, isFinalBlock: true);
+                    status.ShouldBe(DecodeStatus.Done);
+                    consumed.ShouldBe(stream.Length, $"Single-stream rewind mismatch for litCount={litCount}");
+                    written.ShouldBe(litCount);
+                    single.ErrorReason.ShouldBe(BlastErrorReason.None);
+                }
+                finally
+                {
+                    single.Dispose();
+                }
+
+                // Multi-stream: two concatenated streams with non-zero padding must decode cleanly.
+                byte[] doubled = stream.Concat(stream).ToArray();
+                var multi = BlastDecoderCore.Create(multiStream: true, allowMissingEndMarker: true);
+                try
+                {
+                    byte[] output = new byte[(litCount * 2) + 1024];
+                    DecodeStatus status = multi.Decode(doubled, output, out int consumed, out int written, isFinalBlock: true);
+                    status.ShouldBe(DecodeStatus.Done);
+                    consumed.ShouldBe(doubled.Length, $"Multi-stream rewind mismatch for litCount={litCount}");
+                    written.ShouldBe(litCount * 2);
+                    multi.ErrorReason.ShouldBe(BlastErrorReason.None);
+                }
+                finally
+                {
+                    multi.Dispose();
+                }
+            }
+        }
+
+        [Fact]
+        public void core_ignores_undersized_caller_window_and_decodes_safely()
+        {
+            // Passing a caller window smaller than 4096 must not cause an out-of-range access.
+            byte[] stream = BuildBinaryStreamWithMaxDistanceCopy(4096, 4096);
+            byte[] tinyWindow = new byte[16];
+            var core = BlastDecoderCore.Create(window: tinyWindow);
+            try
+            {
+                var result = new MemoryStream();
+                byte[] outChunk = new byte[256];
+                int inPos = 0;
+
+                while (true)
+                {
+                    DecodeStatus status = core.Decode(
+                        stream.AsSpan(inPos),
+                        outChunk,
+                        out int consumed,
+                        out int written,
+                        isFinalBlock: true);
+
+                    inPos += consumed;
+                    if (written > 0)
+                    {
+                        result.Write(outChunk, 0, written);
+                    }
+
+                    if (status == DecodeStatus.Done)
+                    {
+                        break;
+                    }
+
+                    status.ShouldBe(DecodeStatus.OutputFull);
+                }
+
+                result.Length.ShouldBe(4096 + 3);
+            }
+            finally
+            {
+                core.Dispose();
+            }
+        }
+
+        [Fact]
+        public void core_handles_distance_4096_boundary_and_window_wrap()
+        {
+            // 4095 bytes emitted -> distance 4096 must fail with DistanceTooFarBack.
+            byte[] tooFar = BuildBinaryStreamWithMaxDistanceCopy(4095, 4096);
+            RunChunkedAndAssert("dist-4096-at-4095", tooFar, expected: null, BlastErrorReason.DistanceTooFarBack, 64, 64, random: null);
+
+            // 4096 bytes emitted -> distance 4096 must succeed across chunked window wrap.
+            byte[] exact = BuildBinaryStreamWithMaxDistanceCopy(4096, 4096);
+            byte[] expectedExact = new byte[4099];
+            for (int i = 0; i < 4096; i++)
+            {
+                expectedExact[i] = (byte)(i & 0xFF);
+            }
+
+            expectedExact[4096] = expectedExact[0];
+            expectedExact[4097] = expectedExact[1];
+            expectedExact[4098] = expectedExact[2];
+            RunChunkedAndAssert("dist-4096-at-4096", exact, expectedExact, expectedReason: null, 13, 37, random: null);
+        }
+
+        [Fact]
+        public void decompress_cleans_up_on_output_stream_exception()
+        {
+            byte[] inputBytes = { 0x00, 0x04, 0x82, 0x24, 0x25, 0x8f, 0x80, 0x7f };
+            using var input = new MemoryStream(inputBytes, writable: false);
+            using var failingOutput = new ThrowingWriteStream();
+
+            Should.Throw<IOException>(() => new BlastDecoder(input, failingOutput).Decompress());
+        }
+
+        [Fact]
+        public void core_and_decompress_never_crash_on_deterministic_fuzzed_inputs()
+        {
+            // Fixed seed, bounded run time: mutate every corpus stream with bit flips, byte mutations,
+            // truncations, and random garbage, exercising full-size and 1-byte chunked buffers.
+            const int seed = 0x25F02219;
+            var rng = new Random(seed);
+            var inputs = new List<(string Label, byte[] Data)>();
+
+            foreach (var entry in Manifest.Value.Entries)
+            {
+                var (compressed, _, _) = LoadCase(entry.Id);
+                byte[] sample = compressed.Length <= 4096 ? compressed : compressed.AsSpan(0, 4096).ToArray();
+
+                // Truncations
+                for (int t = 0; t < 4; t++)
+                {
+                    int len = sample.Length == 0 ? 0 : rng.Next(0, sample.Length);
+                    inputs.Add(($"{entry.Id}:trunc:{t}", sample.AsSpan(0, len).ToArray()));
+                }
+
+                // Single-bit flips
+                for (int f = 0; f < 4; f++)
+                {
+                    if (sample.Length == 0)
+                    {
+                        break;
+                    }
+
+                    byte[] mut = (byte[])sample.Clone();
+                    int idx = rng.Next(mut.Length);
+                    mut[idx] ^= (byte)(1 << rng.Next(8));
+                    inputs.Add(($"{entry.Id}:bitflip:{f}", mut));
+                }
+
+                // Multi-byte mutations
+                for (int m = 0; m < 4; m++)
+                {
+                    if (sample.Length == 0)
+                    {
+                        break;
+                    }
+
+                    byte[] mut = (byte[])sample.Clone();
+                    int edits = rng.Next(1, Math.Min(8, mut.Length + 1));
+                    for (int k = 0; k < edits; k++)
+                    {
+                        mut[rng.Next(mut.Length)] = (byte)rng.Next(256);
+                    }
+
+                    inputs.Add(($"{entry.Id}:bytemut:{m}", mut));
+                }
+            }
+
+            // Random garbage (mix of valid headers + random payloads and completely random bytes).
+            for (int g = 0; g < 160; g++)
+            {
+                int len = rng.Next(0, 256);
+                byte[] buf = new byte[len];
+                rng.NextBytes(buf);
+                if (g < 120 && len >= 2)
+                {
+                    buf[0] = (byte)rng.Next(2);
+                    buf[1] = (byte)rng.Next(4, 7);
+                }
+
+                inputs.Add(($"garbage:{g}", buf));
+            }
+
+            byte[] fullScratch = new byte[16384];
+            byte[] oneByteScratch = new byte[1];
+
+            for (int i = 0; i < inputs.Count; i++)
+            {
+                var (label, data) = inputs[i];
+
+                // 1. Direct core with full-size buffers.
+                AssertCoreFuzzSafe(label, data, fullScratch, inputChunkSize: Math.Max(data.Length, 1), maxTotalOutput: 262144);
+
+                // 2. Direct core with 1-byte input and 1-byte output chunks (capped to keep run time bounded).
+                byte[] smallSlice = data.Length <= 256 ? data : data.AsSpan(0, 256).ToArray();
+                AssertCoreFuzzSafe(label + ":1x1", smallSlice, oneByteScratch, inputChunkSize: 1, maxTotalOutput: 8192);
+
+                // 3. BlastDecoder.Decompress(): must either succeed or throw only BlastException.
+                using var input = new MemoryStream(data, writable: false);
+                using var output = new BoundedNullStream(262144);
+                try
+                {
+                    new BlastDecoder(input, output).Decompress();
+                }
+                catch (BlastException)
+                {
+                    // Expected for malformed streams.
+                }
+                catch (OutputLimitReachedException)
+                {
+                    // Valid expansion exceeded fuzz output cap; still proves no unexpected core failure.
+                }
+            }
+        }
+
+        private static void AssertCoreFuzzSafe(
+            string label,
+            byte[] data,
+            byte[] outputBuffer,
+            int inputChunkSize,
+            int maxTotalOutput)
+        {
+            var core = BlastDecoderCore.Create(multiStream: true, allowMissingEndMarker: true);
+            try
+            {
+                int inPos = 0;
+                int inLen = data.Length;
+                int inWindowEnd = 0;
+                bool inputExhausted = false;
+                int totalWritten = 0;
+                int stallGuard = 0;
+
+                while (totalWritten < maxTotalOutput)
+                {
+                    if (inPos == inWindowEnd && !inputExhausted)
+                    {
+                        if (inWindowEnd >= inLen)
+                        {
+                            inputExhausted = true;
+                        }
+                        else
+                        {
+                            inWindowEnd = Math.Min(inLen, inWindowEnd + inputChunkSize);
+                        }
+                    }
+
+                    bool isFinal = inputExhausted && inPos == inLen;
+                    var inSlice = data.AsSpan(inPos, inWindowEnd - inPos);
+                    var outSlice = outputBuffer.AsSpan();
+
+                    DecodeStatus status = core.Decode(inSlice, outSlice, out int consumed, out int written, isFinal);
+
+                    (status is DecodeStatus.Done or DecodeStatus.NeedMoreInput or DecodeStatus.OutputFull or DecodeStatus.InvalidData)
+                        .ShouldBeTrue($"Invalid status {status} on '{label}'");
+                    consumed.ShouldBeGreaterThanOrEqualTo(0, $"Negative consumed on '{label}'");
+                    consumed.ShouldBeLessThanOrEqualTo(inSlice.Length, $"Consumed exceeded input slice on '{label}'");
+                    written.ShouldBeGreaterThanOrEqualTo(0, $"Negative written on '{label}'");
+                    written.ShouldBeLessThanOrEqualTo(outSlice.Length, $"Written exceeded output slice on '{label}'");
+
+                    inPos += consumed;
+                    totalWritten += written;
+
+                    if (status == DecodeStatus.Done)
+                    {
+                        core.ErrorReason.ShouldBe(BlastErrorReason.None, $"Done with non-None error on '{label}'");
+                        return;
+                    }
+
+                    if (status == DecodeStatus.InvalidData)
+                    {
+                        core.ErrorReason.ShouldNotBe(BlastErrorReason.None, $"InvalidData with None error on '{label}'");
+                        return;
+                    }
+
+                    if (status == DecodeStatus.NeedMoreInput)
+                    {
+                        if (inWindowEnd < inLen)
+                        {
+                            inWindowEnd = Math.Min(inLen, inWindowEnd + inputChunkSize);
+                        }
+                        else if (!inputExhausted)
+                        {
+                            inputExhausted = true;
+                        }
+                        else
+                        {
+                            Assert.Fail($"Fuzz input '{label}' returned NeedMoreInput after isFinalBlock=true");
+                        }
+                    }
+
+                    if (consumed == 0 && written == 0)
+                    {
+                        stallGuard++;
+                        stallGuard.ShouldBeLessThan(64, $"Decoder stalled on fuzz input '{label}'");
+                    }
+                    else
+                    {
+                        stallGuard = 0;
+                    }
+                }
+            }
+            finally
+            {
+                core.Dispose();
+            }
+        }
+
+        private static byte[] BuildBinaryLiteralStreamWithEos(int literalCount, bool nonZeroPadding)
+        {
+            using var ms = new MemoryStream();
+            ms.WriteByte(0x00); // uncoded literals
+            ms.WriteByte(0x04); // k = 4
+            ulong buf = 0;
+            int count = 0;
+
+            void WriteBits(uint val, int bits)
+            {
+                buf |= (ulong)val << count;
+                count += bits;
+                while (count >= 8)
+                {
+                    ms.WriteByte((byte)buf);
+                    buf >>= 8;
+                    count -= 8;
+                }
+            }
+
+            for (int i = 0; i < literalCount; i++)
+            {
+                WriteBits(0, 1);
+                WriteBits((uint)('A' + (i % 26)), 8);
+            }
+
+            // End-of-stream marker: flag 1, length sym 15 (7 zero bits), extra 0xFF (8 one bits).
+            WriteBits(1, 1);
+            WriteBits(0, 7);
+            WriteBits(0xFF, 8);
+
+            if (count > 0)
+            {
+                if (nonZeroPadding)
+                {
+                    int padBits = 8 - count;
+                    buf |= ((1UL << padBits) - 1UL) << count;
+                }
+
+                ms.WriteByte((byte)buf);
+            }
+
+            return ms.ToArray();
+        }
+
+        private static byte[] BuildBinaryStreamWithMaxDistanceCopy(int literalCount, int distance)
+        {
+            using var ms = new MemoryStream();
+            ms.WriteByte(0x00); // uncoded literals
+            ms.WriteByte(0x06); // k = 6 -> 4096-byte dictionary
+            ulong buf = 0;
+            int count = 0;
+
+            void WriteBits(uint val, int bits)
+            {
+                buf |= (ulong)val << count;
+                count += bits;
+                while (count >= 8)
+                {
+                    ms.WriteByte((byte)buf);
+                    buf >>= 8;
+                    count -= 8;
+                }
+            }
+
+            for (int i = 0; i < literalCount; i++)
+            {
+                WriteBits(0, 1);
+                WriteBits((uint)(i & 0xFF), 8);
+            }
+
+            // Copy of length 3 (length symbol 0: 2 one bits) at distance 4096 (distHigh=63: 8 zero bits, extra=63).
+            WriteBits(1, 1);
+            WriteBits(0b11, 2);
+            int d = distance - 1;
+            int distHigh = d >> 6;
+            int extra = d & 63;
+            distHigh.ShouldBe(63);
+            WriteBits(0, 8);
+            WriteBits((uint)extra, 6);
+
+            // End-of-stream marker.
+            WriteBits(1, 1);
+            WriteBits(0, 7);
+            WriteBits(0xFF, 8);
+
+            if (count > 0)
+            {
+                ms.WriteByte((byte)buf);
+            }
+
+            return ms.ToArray();
+        }
+
+        private sealed class ThrowingWriteStream : Stream
+        {
+            public override bool CanRead => false;
+            public override bool CanSeek => false;
+            public override bool CanWrite => true;
+            public override long Length => 0;
+            public override long Position { get => 0; set => throw new NotSupportedException(); }
+            public override void Flush() { }
+            public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+            public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+            public override void SetLength(long value) => throw new NotSupportedException();
+            public override void Write(byte[] buffer, int offset, int count) => throw new IOException("Simulated output failure.");
+        }
+
+        private sealed class OutputLimitReachedException : Exception
+        {
+        }
+
+        private sealed class BoundedNullStream : Stream
+        {
+            private readonly int _maxBytes;
+            private int _written;
+
+            public BoundedNullStream(int maxBytes) => _maxBytes = maxBytes;
+            public override bool CanRead => false;
+            public override bool CanSeek => false;
+            public override bool CanWrite => true;
+            public override long Length => _written;
+            public override long Position { get => _written; set => throw new NotSupportedException(); }
+            public override void Flush() { }
+            public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+            public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+            public override void SetLength(long value) => throw new NotSupportedException();
+            public override void Write(byte[] buffer, int offset, int count)
+            {
+                _written += count;
+                if (_written > _maxBytes)
+                {
+                    throw new OutputLimitReachedException();
+                }
+            }
+        }
+
         private static void RunChunkedAndAssert(
             string caseId,
             byte[] compressed,

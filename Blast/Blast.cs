@@ -77,13 +77,13 @@ namespace Blast
             byte[] outputBuffer = ArrayPool<byte>.Shared.Rent(OutputBufferSize);
             byte[] windowBuffer = ArrayPool<byte>.Shared.Rent(MAX_WIN);
 
+            BlastDecoderCore core = BlastDecoderCore.Create(
+                window: windowBuffer,
+                multiStream: true,
+                allowMissingEndMarker: true);
+
             try
             {
-                BlastDecoderCore core = BlastDecoderCore.Create(
-                    window: windowBuffer,
-                    multiStream: true,
-                    allowMissingEndMarker: true);
-
                 int inputOffset = 0;
                 int inputCount = 0;
                 bool isFinalBlock = false;
@@ -156,6 +156,7 @@ namespace Blast
             }
             finally
             {
+                core.Dispose();
                 ArrayPool<byte>.Shared.Return(windowBuffer, clearArray: false);
                 ArrayPool<byte>.Shared.Return(outputBuffer, clearArray: false);
                 ArrayPool<byte>.Shared.Return(inputBuffer, clearArray: false);
