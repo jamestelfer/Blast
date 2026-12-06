@@ -132,7 +132,6 @@ namespace Blast
         {
             // read header (start of compressed stream)
             bool codedLiteral = ReadCodedLiteralHeader();
-            var readLiteral = codedLiteral ? (Func<byte>)ReadCodedLiteral : ReadUncodedLiteral;
 
             // log2(dictionary size) - 6
             int dictSize = _bitStream.GetBits(8);
@@ -148,20 +147,47 @@ namespace Blast
                 // decode literals and length/distance pairs
                 do
                 {
-                    // Accept a stream that ends cleanly at a symbol boundary
-                    // with only zero padding bits left in the final byte.
-                    if (_bitStream.IsAtCleanEndOfInput())
+                    // Bit indicates whether to read literal from stream or encoded length+distance pair.
+                    // If the bit buffer is empty and no unread input bytes remain, the stream ended
+                    // cleanly on a byte boundary without an end-of-stream marker.
+                    if (!_bitStream.TryGetNextCodeIndicator(out int nextCodeIndicator, out bool startedOnByteBoundary))
                     {
                         break;
                     }
 
-                    // Bit indicates whether to read literal from stream or encoded length+distance pair
-                    int nextCodeIndicator = _bitStream.GetBits(1);
-
                     if (nextCodeIndicator == LITERAL_INDICATOR)
                     {
-                        // get literal and write it
-                        WriteBuffer(readLiteral());
+                        // get literal and write it; if input runs out on a literal whose
+                        // consumed bits were all zero within the final byte, treat those
+                        // trailing zero bits as clean padding rather than a truncated literal
+                        if (codedLiteral)
+                        {
+                            if (!TryDecodeLiteral(startedOnByteBoundary, out byte literal, out bool cleanEnd))
+                            {
+                                if (cleanEnd)
+                                {
+                                    break;
+                                }
+
+                                throw new BlastException(BlastException.OutOfInputMessage);
+                            }
+
+                            WriteBuffer(literal);
+                        }
+                        else
+                        {
+                            if (!_bitStream.TryReadUncodedLiteral(startedOnByteBoundary, out byte literal, out bool cleanEnd))
+                            {
+                                if (cleanEnd)
+                                {
+                                    break;
+                                }
+
+                                throw new BlastException(BlastException.OutOfInputMessage);
+                            }
+
+                            WriteBuffer(literal);
+                        }
                     }
                     else
                     {
@@ -185,13 +211,72 @@ namespace Blast
             }
         }
 
-        private byte ReadUncodedLiteral()
+        private bool TryDecodeLiteral(bool startedOnByteBoundary, out byte literal, out bool cleanEnd)
         {
-            return (byte)_bitStream.GetBits(8);
-        }
-        private byte ReadCodedLiteral()
-        {
-            return (byte)Decode(HuffmanTable.LITERAL_CODE);
+            HuffmanTable h = HuffmanTable.LITERAL_CODE;
+            int len = 1;
+            int code = 0;
+            int first = 0;
+            int count;
+            int index = 0;
+            int bitbuf;
+            int left;
+            int next = 1;
+
+            var bufferState = _bitStream.State;
+            (bitbuf, left) = bufferState;
+
+            bool consumedNewByte = startedOnByteBoundary;
+
+            while (true)
+            {
+                while (left-- > 0)
+                {
+                    code |= (bitbuf & 1) ^ 1;
+                    bitbuf >>= 1;
+
+                    count = h.count[next++];
+
+                    if (code < first + count)
+                    {
+                        _bitStream.State = (bitbuf, ((bufferState.bufferCount - len) & 7));
+                        literal = (byte)h.symbol[index + (code - first)];
+                        cleanEnd = false;
+                        return true;
+                    }
+
+                    index += count;
+                    first += count;
+
+                    first <<= 1;
+                    code <<= 1;
+
+                    len++;
+                }
+
+                left = (HuffmanTable.MAX_BITS + 1) - len;
+                if (left == 0)
+                    break;
+
+                if (!_inputBuffer.TryConsumeByte(out byte nextByte))
+                {
+                    // Clean end of stream if no byte was fetched for this symbol
+                    // and all remaining bits in the final byte were zero.
+                    literal = 0;
+                    cleanEnd = !consumedNewByte && bufferState.buffer == 0;
+                    return false;
+                }
+
+                consumedNewByte = true;
+                bitbuf = nextByte;
+
+                if (left > 8)
+                    left = 8;
+            }
+
+            literal = unchecked((byte)-9);
+            cleanEnd = false;
+            return true;
         }
 
         private bool ReadCodedLiteralHeader()

@@ -140,8 +140,30 @@ namespace BlastTests
         {
             // ASCII literal 0x20 (5 bits) followed by 11 zero bits of a truncated 14-bit 0xFF literal.
             byte[] truncatedAscii = { 0x01, 0x04, 0x1e, 0x00 };
-            var ex = Should.Throw<BlastException>(() => Decompress(truncatedAscii));
-            ex.Message.ShouldBe(BlastException.OutOfInputMessage);
+            var ex1 = Should.Throw<BlastException>(() => Decompress(truncatedAscii));
+            ex1.Message.ShouldBe(BlastException.OutOfInputMessage);
+
+            // Header + 0x00 byte = 8 zero bits (truncated 9-bit binary literal 0x00 at byte boundary).
+            byte[] truncatedBinary = { 0x00, 0x04, 0x00 };
+            var ex2 = Should.Throw<BlastException>(() => Decompress(truncatedBinary));
+            ex2.Message.ShouldBe(BlastException.OutOfInputMessage);
+
+            // ASCII literal 0xFF (14 zero bits) truncated at 8 zero bits (one all-zero byte after header).
+            byte[] truncatedAsciiOneByte = { 0x01, 0x04, 0x00 };
+            var ex3 = Should.Throw<BlastException>(() => Decompress(truncatedAsciiOneByte));
+            ex3.Message.ShouldBe(BlastException.OutOfInputMessage);
+
+            // Binary literal 'A' (9 bits) + 7 zero bits + 0x00 byte + 0x00 byte = 23 zero bits after 'A':
+            // completes two 9-bit 0x00 literals (18 bits), leaving 5 trailing zero padding bits -> succeeds.
+            byte[] twoZeroLiterals = { 0x00, 0x04, 0x82, 0x00, 0x00, 0x00 };
+            Decompress(twoZeroLiterals).ShouldBe(new byte[] { (byte)'A', 0x00, 0x00 });
+
+            // ASCII literal 0x20 (5 bits) + 0xFF (14 zero bits) + 13 zero bits of a second truncated 0xFF:
+            // total 32 bits (4 bytes), so after 0x20 (5) + 0xFF (14) = 19 bits, 13 zero bits remain across
+            // two bytes (5 bits in byte 2 + 8 bits in byte 3) -> must fail.
+            byte[] truncatedSecondAsciiZero = { 0x01, 0x04, 0x1e, 0x00, 0x00, 0x00 };
+            var ex4 = Should.Throw<BlastException>(() => Decompress(truncatedSecondAsciiZero));
+            ex4.Message.ShouldBe(BlastException.OutOfInputMessage);
         }
 
         [Fact]
