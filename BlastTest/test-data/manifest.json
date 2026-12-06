@@ -537,5 +537,17 @@
     "streams": 1,
     "source": "error",
     "notes": "A valid binary-4096 stream whose end marker started on a byte boundary, with the final two bytes (01 FF) removed. Input ends cleanly between tokens."
+  },
+  {
+    "id": "datasus-stac2401",
+    "compressed": "real-world/datasus/STAC2401.dbc",
+    "container": "dbc",
+    "expected": "real-world/datasus/STAC2401.dbf-body.bin",
+    "expectedError": null,
+    "mode": "binary",
+    "dictionarySize": 4096,
+    "streams": 1,
+    "source": "datasus",
+    "notes": "DATASUS CNES establishments file (ST), Acre, January 2024, unmodified. container \"dbc\": the stream starts at offset H + 4, where H is the little-endian 16-bit DBF header length at bytes 8-9, as in read.dbc src/dbc2dbf.c. Tests compute the offset from the header; for this file H = 6689, so the stream starts at byte 6693. Expected output is the decompressed DBF body. Decoders 1 and 2 agree byte for byte."
   }
 ]

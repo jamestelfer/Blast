@@ -27,6 +27,7 @@ Every generation step below is described in enough detail to reproduce it by han
 | `generated/` | Synthetic originals, each compressed in all six variants. |
 | `edge/` | Boundary cases: empty input, one byte, long runs, maximum distances, multiple streams. |
 | `errors/` | Malformed streams. Each has an expected error instead of an expected output. |
+| `real-world/datasus/` | One unmodified DATASUS `.dbc` file, its extracted stream, the expected output and a `LICENSE` notice. |
 | `.gitattributes` | `* -text`, so Git never normalises line endings in these files. |
 
 Compressed files are named `<original>.<mode>-<dictionary size>.blast`.
@@ -34,8 +35,9 @@ For example, `generated/lorem-medium.txt.ascii-2048.blast` is `generated/lorem-m
 Multi-stream files use `mixed` in place of the variant.
 A hand-built alternative to an encoder-produced file carries an extra suffix, such as `.len518`.
 
-There is no `real-world/` directory.
-Real-world DATASUS files were deferred until their redistribution licence is confirmed.
+Real-world files keep their original name, and the `.blast` name is built from it.
+They are not covered by the repository's Apache-2.0 licence.
+See [Real-world files](#real-world-files).
 
 ## Manifest
 
@@ -45,13 +47,14 @@ Paths are relative to this directory.
 | Field | Meaning |
 |---|---|
 | `id` | Unique case name. |
-| `compressed` | Path to the `.blast` input. |
+| `compressed` | Path to the compressed input. |
+| `container` | Optional. Absent means `compressed` is a bare stream. `"dbc"` means a DATASUS `.dbc` file: the consumer strips the DBF header and CRC first (see [DATASUS](#extraction)). |
 | `expected` | Path to the expected decompressed output, or `null` for an error case. |
 | `expectedError` | The expected `BlastException` message, or `null`. Messages are the constants in `Blast/BlastException.cs`. |
 | `mode` | `"binary"` (header byte 0 = 0), `"ascii"` (header byte 0 = 1), or `"mixed"` for multi-stream files. |
 | `dictionarySize` | 1024, 2048 or 4096 (header byte 1 = 4, 5 or 6), or `"mixed"`. For error cases it describes the stream before corruption. |
 | `streams` | Number of concatenated streams. |
-| `source` | `"generated"`, `"edge"` or `"error"`. |
+| `source` | `"generated"`, `"edge"`, `"error"` or `"datasus"`. |
 | `notes` | What the case covers and how it was built. |
 
 The variants map to header bytes as follows.
@@ -209,6 +212,79 @@ It is 830 bytes long, and its end marker starts exactly at byte 828.
 | `truncated-mid-token` | Base stream cut to its first 416 bytes. The cut falls 5 bits into a length-2 copy token that starts at bit 3323. | Ran out of input before completing decompression |
 | `no-end-marker` | Base stream with its last two bytes (`01 FF`, the end marker) removed. The input ends cleanly between tokens. | Ran out of input before completing decompression |
 
+## Real-world files
+
+### DATASUS: `STAC2401.dbc`
+
+`real-world/datasus/` holds one file published by the Brazilian Ministry of Health (Ministério da Saúde / DATASUS).
+It is the CNES (Cadastro Nacional de Estabelecimentos de Saúde) "ST" file for Acre, competência January 2024.
+Each row describes a health establishment, not a person.
+
+| Property | Value |
+|---|---|
+| URL | `ftp://ftp.datasus.gov.br/dissemin/publicos/CNES/200508_/Dados/ST/STAC2401.dbc` |
+| Retrieved | 2026-12-06 (UTC) |
+| Server `Last-Modified` | 2024-02-15 17:25:15 GMT |
+| Size | 62,096 bytes |
+| SHA-256 | `b411030223ac367e16a024b0e0233c6d8a80f877a7b493d746cd3a46c82b42ab` |
+
+| File | Contents |
+|---|---|
+| `STAC2401.dbc` | The downloaded file, byte for byte. Tests decompress its embedded stream directly. |
+| `STAC2401.dbf-body.bin` | The expected output: the decompressed DBF body, 685,627 bytes. |
+| `LICENSE` | Attribution and licence notice. |
+
+#### Extraction
+
+A `.dbc` file is a DBF header, then a 4-byte CRC, then one DCL implode stream.
+The stream offset follows `src/dbc2dbf.c` in [danicat/read.dbc](https://github.com/danicat/read.dbc), at commit [`c3cf21f`](https://github.com/danicat/read.dbc/blob/c3cf21f9cdf6222a21cca74e11d8ab730320e042/src/dbc2dbf.c):
+
+- Lines 77 and 110–128 read a little-endian 16-bit header length `H` from bytes 8–9.
+- Lines 133–151 copy the first `H` bytes to the output unchanged.
+- Lines 78 and 162–163 seek to `H + 4`, skipping the CRC, and pass the rest of the file to `blast()`.
+
+For `STAC2401.dbc`, `H` is 6,689, so the stream starts at byte 6,693.
+The stream is every byte from that offset to the end of the `.dbc`, 55,403 bytes.
+Its header is `00 06`: binary literals, 4096-byte dictionary.
+No separate copy of the stream is stored.
+Tests read `H` from the `.dbc` header and decompress from `H + 4`.
+
+`STAC2401.dbf-body.bin` is the stream's decompressed output only.
+It excludes the DBF header that `dbc2dbf` copies in front of it.
+To rebuild the full `.dbf`, prepend the first 6,689 bytes of `STAC2401.dbc`.
+
+#### Acceptance
+
+The expected output was accepted only because Decoders 1 and 2 both succeeded and produced identical bytes (`cmp`).
+Decoder 2 reported one stream, ending at byte 55,403, the end of the file, with 4 padding bits.
+There are no trailing bytes after the end marker.
+
+The rebuilt `.dbf` is structurally consistent:
+
+- The DBF header declares 1,374 records of 499 bytes and 208 field descriptors.
+- The field lengths plus the deletion flag sum to 499.
+- Header (6,689) plus records (1,374 × 499 = 685,626) plus a final `0x1A` end-of-file byte gives 692,316 bytes, the rebuilt size.
+- Every record starts with a space, the "not deleted" flag.
+
+The header's descriptor terminator byte is `0x00`, not the usual `0x0D`.
+This is how DATASUS wrote the file; it does not affect the stream.
+
+#### Licence
+
+The Ministry's OpenDataSUS and dados.gov.br pages list CNES data as "Creative Commons Atribuição" (CC BY, version unstated).
+Decreto nº 8.777/2016, art. 4, makes published federal open data free to use, with credit to the source as the only condition.
+The `.dbc` is redistributed unmodified.
+The `.blast` and `.bin` files are mechanical derivatives used only for testing.
+Credit goes to Ministério da Saúde / DATASUS, and no endorsement by either is implied.
+These files are not covered by the repository's Apache-2.0 licence.
+The full notice and its sources are in [`real-world/datasus/LICENSE`](real-world/datasus/LICENSE).
+
+Two caveats apply:
+
+- The CC BY label appears on the CSV and API versions of CNES on the portal, not on the FTP `.dbc` files.
+  Applying it to the `.dbc` is an inference, not a stated licence.
+- The portal labels were quoted from search-engine snippets, because the pages blocked automated loading.
+
 ## Verification
 
 Every case was checked with three independent decoders.
@@ -226,7 +302,7 @@ The checks were:
    For multi-stream files, each header is read at the stream offsets reported by Decoder 2.
 3. Decoder 3 produces exactly the expected bytes, or raises a `BlastException` with exactly the expected message.
 
-All 49 cases pass checks 1, 2 and 3, with these exceptions in Decoder 1:
+All 50 cases pass checks 1, 2 and 3, with these exceptions in Decoder 1:
 
 - `explode()` rejects any input of 4 bytes or fewer with `CMP_BAD_DATA` before decoding.
   The `empty` streams are exactly 4 bytes.
@@ -252,3 +328,5 @@ All 49 cases pass checks 1, 2 and 3, with these exceptions in Decoder 1:
 | `edge/max-distance-2048.bin` | 2,112 | `04533b9d667ecec1c6777d69f020984b295562ea9a72af807037d8de8b135a73` |
 | `edge/max-distance-4096.bin` | 4,160 | `f1cd34eb11fbdecf718ec9bd56a52797f28f937a83e947e9829e6045988dcdc6` |
 | `edge/multi-stream.bin` | 14,001 | `8c96afcc80eccf69b090b0edf311d18df159d42489fc391f38a0f1bee0030e56` |
+| `real-world/datasus/STAC2401.dbc` | 62,096 | `b411030223ac367e16a024b0e0233c6d8a80f877a7b493d746cd3a46c82b42ab` |
+| `real-world/datasus/STAC2401.dbf-body.bin` | 685,627 | `f7f38c4c6889b0d781859466fab63880ecc198c297f5b03d31ac3bf90388b912` |

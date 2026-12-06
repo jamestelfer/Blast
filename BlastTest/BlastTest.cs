@@ -62,10 +62,36 @@ namespace BlastTests
                 .ShouldBe(Encoding.ASCII.GetBytes("AIAIAIAIAIAIAAIAIAIAIAIAIA"));
         }
 
-        private static byte[] Decompress(byte[] compressedInput)
+        [Fact]
+        public void decompress_datasus_dbc_file()
+        {
+            var baseFolder = Path.Combine(GetTestFileFolder("test-data"), "real-world", "datasus");
+
+            byte[] dbc = File.ReadAllBytes(Path.Combine(baseFolder, "STAC2401.dbc"));
+            byte[] expected = File.ReadAllBytes(Path.Combine(baseFolder, "STAC2401.dbf-body.bin"));
+
+            byte[] actual = Decompress(dbc, DbcStreamOffset(dbc));
+
+            actual.Length.ShouldBe(expected.Length);
+            actual.SequenceEqual(expected).ShouldBeTrue("Decompressed DBF body must match the expected output");
+        }
+
+        /// <summary>
+        /// Offset of the DCL implode stream in a DATASUS .dbc file. The file is a DBF header,
+        /// a 4-byte CRC, then the stream. Bytes 8-9 hold the little-endian DBF header length,
+        /// as read by src/dbc2dbf.c in danicat/read.dbc.
+        /// </summary>
+        private static int DbcStreamOffset(byte[] dbc)
+        {
+            int headerLength = dbc[8] | (dbc[9] << 8);
+            return headerLength + 4;
+        }
+
+        private static byte[] Decompress(byte[] compressedInput, int offset = 0)
         {
             var output = new MemoryStream();
-            new BlastDecoder(new MemoryStream(compressedInput, writable: false), output).Decompress();
+            var input = new MemoryStream(compressedInput, offset, compressedInput.Length - offset, writable: false);
+            new BlastDecoder(input, output).Decompress();
             return output.ToArray();
         }
 
