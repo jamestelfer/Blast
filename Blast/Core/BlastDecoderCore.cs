@@ -328,7 +328,8 @@ namespace Blast.Core
 
             // Virtual output position of the oldest byte still reachable by a copy. History before
             // streamOutStart lives in the window, so histBase may be negative. A copy distance is
-            // valid exactly when it does not exceed outPos - histBase.
+            // valid exactly when it does not exceed outPos - histBase, compared as uint because
+            // that difference exceeds int.MaxValue for outputs within MaxWindow bytes of 2 GiB.
             int histBase = streamOutStart - _streamOutputCount;
 
             // Hot loop: guaranteed >= 8 unread input bytes and enough free output for the longest copy.
@@ -525,7 +526,7 @@ namespace Blast.Core
                     continue;
                 }
 
-                exit = copyDistance > outPos - histBase ? FastExit.Fault : FastExit.WindowCopy;
+                exit = (uint)copyDistance > (uint)(outPos - histBase) ? FastExit.Fault : FastExit.WindowCopy;
                 _pendingDistance = copyDistance;
                 _pendingLength = copyLength;
                 break;
@@ -723,7 +724,7 @@ namespace Blast.Core
                     + (int)((uint)(distBitsView >> (int)((distEntry >> HuffmanTables.DistanceLowOffsetShift) & 0x3F))
                         & ((distEntry >> HuffmanTables.DistanceMaskShift) & 0x3F));
 
-                if (copyDistance > outPos - histBase)
+                if ((uint)copyDistance > (uint)(outPos - histBase))
                 {
                     CommitWindow(output, streamOutStart, outPos, histBase);
                     _bitBuffer = bitBuf;
@@ -861,8 +862,8 @@ namespace Blast.Core
         /// </summary>
         private void CommitWindow(Span<byte> output, int streamOutStart, int outPos, int histBase)
         {
-            int history = outPos - histBase;
-            _streamOutputCount = history < MaxWindow ? history : MaxWindow;
+            uint history = (uint)(outPos - histBase);
+            _streamOutputCount = history < MaxWindow ? (int)history : MaxWindow;
             int produced = outPos - streamOutStart;
             if (produced > 0)
             {
