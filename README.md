@@ -1,45 +1,55 @@
-# Blast decompression algorithm
+# Blast
 
-In various places, a PKWare library is used (often called implode.dll)
-that implements an uncommon, proprietary compression algorithm.
+A C# decompressor for the PKWare Data Compression Library (DCL) "implode" format
+(often distributed as `implode.dll`), ported from [Mark Adler's](https://github.com/madler/)
+C implementation (`blast.c`, 2003). The format was originally reverse-engineered
+by Ben Rudiak-Gould in 2001.
 
-This algorithm was reverse-engineered by Ben Rudiak-Gould back in 2001, and 
-Mark Adler wrote a C implementation in 2003.
+## Quickstart
 
-This project is a translation into C# of the PKWare compression algorithm 
-implemented in C by [Mark Adler](https://github.com/madler/). 
+Install the v1 package from NuGet:
 
-This implementation varies from the C original (see below).
+```bash
+dotnet add package Blast --version 1.0.0
+```
+
+Decompress from an input `Stream` to an output `Stream`:
+
+```csharp
+using System.IO;
+using Blast;
+
+using Stream input = File.OpenRead("compressed.bin");
+using Stream output = File.Create("decompressed.bin");
+
+new BlastDecoder(input, output).Decompress();
+```
+
+## .NET version support
+
+The `Blast` package multi-targets `netstandard2.0` and `net10.0` with no external dependencies:
+
+- **`net10.0`**: .NET 10 and later
+- **`netstandard2.0`**: .NET Framework 4.6.1+, .NET Core 2.0+, and other .NET Standard 2.0-compatible runtimes
+
+Both targets expose the same public API in v1.
+
+## API
+
+In v1, the `Blast` namespace exposes two public types for stream-to-stream decompression:
+
+- `BlastDecoder(Stream inputStream, Stream outputStream)` with `Decompress()` (and `MAX_WIN = 4096`)
+- `BlastException`, thrown on malformed data or truncated input, with public message constants for each error condition
+
+## Variations from `blast.c`
+
+Some legacy formats store multiple compressed streams back to back, each terminated by an end-of-stream marker. Whereas `blast.c` stops after the first stream, `BlastDecoder` checks for remaining input and continues decompressing concatenated streams until the input is exhausted. Streams that end cleanly on a byte boundary without an explicit end-of-stream marker are also accepted.
 
 ## Compression format
 
-Notes on the Blast/implode format taken from the original code are
-collated [in this repository](docs/format.md). Code comments may
-also help understanding the format. 
-
-A detailed protocol description of the format, as implemented here, is in
-[docs/protocol.md](docs/protocol.md).
-
-## Variations
-
-I found that the files compressed in the legacy system I came into contact with
-contained multiple, separate, compressed streams. Each stream is delineated by
-an end of stream marker. Where the base implementation stops at the end of stream,
-this implementation checks for further data on the stream and will start
-decompressing again if it finds any.
-
-## Implementation
-
-This is probably the least elegant way of implementing a decompressor. It would
-be much better to implement Stream, for example. However, it does what it says
-on the tin; it decompresses the stream. If this was being used for something
-that was important, you might go to the trouble of making it work better. For
-me, though, this works faster than shelling out to an executable as the previous system did.
-
-## Usage
-```
-new Blast.BlastDecoder(sourceStream, destinationStream).Decompress();
-```
+- Notes on the Blast/implode format collated from the original code: [docs/format.md](docs/format.md)
+- Detailed protocol description of this decoder's behaviour: [docs/protocol.md](docs/protocol.md)
+- Standalone wire format specification: [docs/blast-protocol.md](docs/blast-protocol.md)
 
 ## Benchmarks
 
