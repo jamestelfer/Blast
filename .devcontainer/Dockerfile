@@ -1,23 +1,17 @@
-# See here for image contents: https://github.com/microsoft/vscode-dev-containers/tree/v0.140.1/containers/dotnetcore/.devcontainer/base.Dockerfile
+# syntax=docker/dockerfile:1
+FROM mcr.microsoft.com/devcontainers/base:2-trixie
 
-# [Choice] .NET version: 10.0, 10.0-noble
-ARG VARIANT="10.0"
-FROM mcr.microsoft.com/devcontainers/dotnet:1-${VARIANT}
-
-# [Option] Install Node.js
-ARG INSTALL_NODE="true"
-ARG NODE_VERSION="lts/*"
-RUN if [ "${INSTALL_NODE}" = "true" ]; then su vscode -c "source /usr/local/share/nvm/nvm.sh && nvm install ${NODE_VERSION} 2>&1"; fi
-
-# [Option] Install Azure CLI
-ARG INSTALL_AZURE_CLI="false"
-COPY library-scripts/azcli-debian.sh /tmp/library-scripts/
-RUN if [ "$INSTALL_AZURE_CLI" = "true" ]; then bash /tmp/library-scripts/azcli-debian.sh; fi \
-    && apt-get clean -y && rm -rf /var/lib/apt/lists/* /tmp/library-scripts
-
-# [Optional] Uncomment this section to install additional OS packages.
-# RUN apt-get update && export DEBIAN_FRONTEND=noninteractive \
-#     && apt-get -y install --no-install-recommends <your-package-list-here>
-
-# [Optional] Uncomment this line to install global node packages.
-# RUN su vscode -c "source /usr/local/share/nvm/nvm.sh && npm install -g <your-package-here>" 2>&1
+# mise installs the .NET SDK, the .NET 8 runtime and just from mise.toml, matching CI.
+RUN <<EOF_RUN
+  set -eux
+  export DEBIAN_FRONTEND=noninteractive
+  apt-get update
+  apt-get install -y --no-install-recommends extrepo libicu76
+  extrepo enable mise
+  apt-get remove -y --auto-remove extrepo
+  apt-get update
+  apt-get install -y --no-install-recommends mise
+  rm -rf /var/lib/apt/lists/*
+  echo 'eval "$(mise activate bash)"' >> /etc/bash.bashrc
+  echo 'eval "$(mise activate zsh)"' >> /etc/zsh/zshrc
+EOF_RUN
