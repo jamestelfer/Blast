@@ -58,7 +58,7 @@ There are two kinds of bit field, and they are read differently.
 **Plain integer fields** (header bytes, uncoded literals, length extra bits, distance extra bits) are read LSB first.
 The first bit read is bit 0 of the value, the second is bit 1, and so on.
 An `n`-bit field that starts on a byte boundary is therefore the low `n` bits of the byte, with no bit reversal.
-`BitStream.GetBits(n)` (`Blast/BitStream.cs:30`) implements this.
+`BlastDecoderCore` (`Blast/Core/BlastDecoderCore.cs`) reads these fields directly from a 64-bit LSB-first bit buffer.
 
 **Huffman codes** are read one bit at a time, most significant bit (MSB) of the code first.
 Each bit is also inverted before it is used (see [Huffman decoding procedure](#huffman-decoding-procedure)).
@@ -79,9 +79,9 @@ After the end-of-stream marker, the remaining bits of the current byte are `padd
 The next stream, if any, starts at the next byte boundary.
 The decoder discards padding bits, whatever their value; see [Implementation behaviour](#implementation-behaviour).
 
-After each stream, the decoder checks the underlying input for more data (`Blast/Blast.cs:128`).
+After each stream, the core transitions to `StreamBoundary` and checks for further input (`Blast/Core/BlastDecoderCore.cs`).
 If any byte remains, the decoder treats it as the start of another stream header.
-Decoding stops cleanly only when the input is exhausted exactly at a stream boundary.
+Decoding stops cleanly only when the input is exhausted (`isFinalBlock == true`) at a stream boundary.
 
 The PKWare library and `blast.c` handle a single stream only.
 Multi-stream support is specific to this implementation.
@@ -96,16 +96,16 @@ Because it always starts on a byte boundary, the fields equal the raw byte value
 | 0 | 8 bits | Literal mode | `0`, `1` | `0`: literals are stored as raw 8-bit values. `1`: literals are Huffman coded with the literal code. |
 | 1 | 8 bits | Dictionary size `k` | `4`, `5`, `6` | Number of low-order distance bits. Dictionary size is `2^(k+6)` bytes: 1024, 2048 or 4096. |
 
-The decoder validates the literal mode before reading the dictionary size byte (`Blast/Blast.cs:190`).
-A literal mode greater than 1 raises `BlastException` with "Literal flag not zero or one".
-A dictionary size outside 4–6 raises "Dictionary size not in 4..6".
+The decoder validates the literal mode before reading the dictionary size byte (`Blast/Core/BlastDecoderCore.cs`).
+A literal mode greater than 1 reports `BlastErrorReason.InvalidLiteralFlag` (translated by `BlastDecoder.Decompress()` to `BlastException` with "Literal flag not zero or one").
+A dictionary size outside 4–6 reports `BlastErrorReason.InvalidDictionarySize` ("Dictionary size not in 4..6").
 
 ## Token sequence
 
 Immediately after the header, the stream is a sequence of tokens.
 Tokens are bit-packed with no alignment between them.
 
-Each token begins with a single flag bit (`Blast/Blast.cs:152`):
+Each token begins with a single flag bit (`Blast/Core/BlastDecoderCore.cs`):
 
 | Flag | Token |
 |---:|---|
@@ -124,7 +124,7 @@ The distance part is absent only when the decoded length is 519, the end-of-stre
 The literal encoding depends on the header's literal mode.
 
 **Uncoded (mode 0).**
-The literal is the next 8 bits, read as a plain integer field (`Blast/Blast.cs:183`).
+The literal is the next 8 bits, read as a plain integer field (`Blast/Core/BlastDecoderCore.cs`).
 The value is not bit-reversed.
 When the literal is not byte aligned, its bits span two input bytes, low bits first.
 
@@ -172,14 +172,14 @@ This ordering gives length 3, the most common match length, the shortest code.
 Valid copy lengths are 2–518.
 The value 519 (symbol 15 with all 8 extra bits set) is the end-of-stream marker.
 
-The tables are `LENGTH_CODE_BASE` and `LENGTH_CODE_EXTRA` in `Blast/Blast.cs:60`.
+The base and extra-bit tables are packed into `HuffmanTables.LengthTable` in `Blast/Core/HuffmanTables.cs`.
 
 ## Distance codes
 
 A distance is encoded as a distance-code symbol, followed by a fixed number of low-order extra bits.
 It follows the length immediately.
 
-The number of extra bits `e` depends on the length just decoded (`Blast/Blast.cs:215`):
+The number of extra bits `e` depends on the length just decoded (`Blast/Core/BlastDecoderCore.cs`):
 
 | Length | `e` |
 |---|---|
@@ -228,7 +228,7 @@ Distance code (stream codes):
 | 15 | `010111` | 31 | `0011000` | 47 | `0001000` | 63 | `00000000` |
 
 A distance must not reach back before the first byte this stream has output.
-If it does, the decoder raises "Distance is too far back" (`Blast/Blast.cs:221`).
+If it does, the decoder reports `BlastErrorReason.DistanceTooFarBack` ("Distance is too far back", `Blast/Core/BlastDecoderCore.cs`).
 
 The format permits any distance up to the dictionary size.
 The decoder does not check that a distance is consistent with the encoder's actual window; the encoding itself caps distances at `2^(k+6)`.
@@ -244,11 +244,11 @@ The end-of-stream marker is a token with:
 That is 16 bits in total: `1 0000000 11111111` in stream order.
 No distance follows.
 
-On reading the marker, the decoder (`Blast/Blast.cs:164`):
+On reading the marker, the decoder (`Blast/Core/BlastDecoderCore.cs`):
 
-1. writes all buffered output to the destination stream;
-2. clears the bit buffer and sets the bit count to zero, so the padding bits are discarded and the next read starts at a byte boundary;
-3. resets the output window, so a following stream cannot reference this stream's data.
+1. leaves all bytes decoded so far in the caller's output span (and `BlastDecoder.Decompress()` writes them to the destination stream);
+2. rewinds any whole prefetched bytes back into `bytesConsumed`, then clears the bit buffer and sets the bit count to zero so intra-byte padding bits are discarded and the next stream starts on the exact next byte boundary;
+3. resets the sliding window position and per-stream output count, so a following stream cannot reference this stream's data.
 
 A stream that omits the end-of-stream marker is accepted if input ends at a symbol boundary with only zero bits left in the final byte; see [Implementation behaviour](#implementation-behaviour).
 A stream truncated mid-symbol, or with non-zero bits remaining in the final byte without completing a symbol, raises "Ran out of input before completing decompression".
@@ -267,25 +267,16 @@ Examples:
 - distance 4, length 12: repeats the last four bytes three times;
 - distance 2, length 11, after output `AI`: produces `AIAIAIAIAIA`.
 
-`WriteWindowSegment` (`Blast/Blast.cs`) implements the overlap with block copies of at most `distance` bytes each.
+`CopyToOutputFast`, `CopyToOutput` and `CopyFromWindowAndOutput` (`Blast/Core/BlastDecoderCore.cs`) implement copies with `Span.Fill` for distance 1, direct block copies for non-overlapping ranges, and doubling block copies for overlapping ranges (`1 < distance < length`).
 Because each chunk only reads bytes that are already written, the result equals a byte-by-byte forward copy.
 
-### Output buffer
+### Output buffer and sliding window
 
-The decoder holds output in an 8192-byte buffer (`2 × MAX_WIN`, where `MAX_WIN` is 4096).
-The buffer doubles as the sliding window.
+`BlastDecoderCore` writes decoded bytes directly into the caller's output `Span<byte>` and maintains a 4,096-byte (`MAX_WIN`) circular history buffer only across chunk boundaries (or when a back-reference reaches before the start of the current output span).
+When `Decode` returns or suspends on `NeedMoreInput`, `OutputFull` or `InvalidData`, the tail `min(written, 4096)` bytes are copied into the circular window.
 
-Before each write, `EnsureBufferSpace` (`Blast/Blast.cs:364`) checks whether the write fits.
-When `position + required >= 8192`, the decoder:
-
-1. writes every byte except the most recent 4096 to the destination stream;
-2. moves the most recent 4096 bytes to the start of the buffer;
-3. sets the write position to 4096;
-4. adjusts the pending copy's source index by the same offset.
-
-The window always retains at least 4096 bytes of history once that much output exists.
-That covers the largest dictionary size.
-A single chunk is at most 518 bytes, so one shift always makes room.
+`BlastDecoder.Decompress()` (`Blast/Blast.cs`) rents a 16 KB input buffer, a 32 KB output buffer and the 4 KB history window from `ArrayPool<byte>.Shared`, returning all three in a `finally` block.
+If a copy of up to 518 bytes exceeds the remaining output span, the core writes what fits, records the remaining count and distance in `DrainPendingCopy`, and returns `DecodeStatus.OutputFull`; the next call resumes the copy before reading any further bits.
 
 ## Huffman code construction
 
@@ -294,7 +285,7 @@ Each code is fully defined by the bit length of each symbol.
 
 ### Compact length encoding
 
-The source code stores symbol bit lengths in run-length form (`HuffmanTable.Construct`, `Blast/HuffmanTable.cs:82`).
+The source code stores symbol bit lengths in run-length form (`HuffmanTables.ExpandLengths`, `Blast/Core/HuffmanTables.cs`).
 Each byte describes a run of symbols with equal bit length:
 
 ```
@@ -325,10 +316,11 @@ The maximum code length, `MAX_BITS`, is 13.
 
 ### Decoding tables
 
-`Construct` builds two arrays per code:
+`HuffmanTables` (`Blast/Core/HuffmanTables.cs`) expands the compact run-length code lengths once during static initialisation, computes the complemented canonical stream code for each symbol, bit-reverses each code into LSB-first transmission order, and replicates each entry across all upper index bits of three flat lookup tables:
 
-- `count[len]`: number of symbols with bit length `len`, for `len` in 1–13;
-- `symbol[]`: symbols sorted by bit length, then by symbol value within each length.
+- `LengthTable` (128 `uint` entries, 7-bit index): packs Huffman code length, extra-bit count, combined bit count and base copy length into a single read;
+- `DistanceTable` (256 `ushort` entries, 8-bit index): packs distance high symbol (`0..63`) and Huffman code length;
+- `LiteralDirectTable` (8,192 `ushort` entries, 13-bit index): packs literal byte (`0..255`) and Huffman code length for single-lookup ASCII decoding.
 
 ### Canonical assignment
 
@@ -355,106 +347,76 @@ Example (length code):
 
 ## Huffman decoding procedure
 
-`BlastDecoder.Decode` (`Blast/Blast.cs:276`) decodes one symbol.
-It is the canonical-code decoder from `blast.c`, operating directly on the bit buffer.
-
-Logically, the procedure is:
-
-```
-code  = 0    // canonical value accumulated so far
-first = 0    // first canonical value of the current length
-index = 0    // offset in symbol[] of the first symbol of the current length
-for len = 1 to MAX_BITS:
-    code  |= next_bit() XOR 1        // invert the stream bit
-    count  = h.count[len]
-    if code < first + count:
-        return h.symbol[index + (code - first)]
-    index += count
-    first  = (first + count) << 1
-    code <<= 1
-return -9                            // invalid code
-```
-
-Inverting each bit converts the stream code back to its canonical value.
-Accumulating MSB first allows a plain integer comparison against `first + count` at each length.
+Because the lookup tables already store bit-reversed, complemented stream codes replicated across all unused upper bits, `BlastDecoderCore` (`Blast/Core/BlastDecoderCore.cs`) decodes each Huffman symbol in a single masked table read with no per-bit loop or inversion.
 
 ### Bit buffer handling
 
-`Decode` reads the remaining bits from `BitStream`'s buffer first.
-It then reads further whole bytes straight from `InputBuffer`, up to `MAX_BITS + 1 - len` bits at a time, capped at 8.
+`BlastDecoderCore` maintains a 64-bit LSB-first bit buffer (`ulong _bitBuffer`) and valid bit count (`int _bitCount`):
 
-When a symbol is found, `Decode` writes the bit buffer state back (`Blast/Blast.cs:308`):
-
-- the buffer holds the unused high bits of the most recently loaded byte;
-- the bit count is `(previousCount - len) & 7`.
-
-Bits are never read past the byte that holds the last bit of the code.
-The `BitStream` and `Decode` therefore share a single, consistent position.
+- On the hot path (at least 8 unread input bytes and 518 free output bytes), whenever `_bitCount < 32`, a single unaligned 64-bit little-endian load refills up to 7 bytes, leaving `_bitCount` in `56..63`. That covers the worst-case 30-bit copy token (or multiple consecutive literals) without a second refill.
+- Near the end of either span, the tail loop refills byte-by-byte and verifies that the full token fits inside `_bitCount` before consuming any bits, preventing look-ahead from over-consuming input or misclassifying truncated streams.
+- When suspending on `OutputFull` or exiting at an end-of-stream marker, any whole prefetched bytes (`_bitCount >> 3`) are rewound into `bytesConsumed`.
 
 ### Invalid codes
 
-`Decode` returns -9 after 13 bits without a match.
-That cannot happen with the three built-in codes, because they are complete.
-Running out of input during a code raises "Ran out of input before completing decompression" from `InputBuffer.ConsumeByte` instead.
+All three built-in codes are complete, so every valid bit sequence of sufficient length resolves to a symbol.
+Running out of input during a code suspends with `DecodeStatus.NeedMoreInput` while `isFinalBlock` is `false`, and reports `BlastErrorReason.UnexpectedEndOfInput` when `isFinalBlock` is `true` (unless the #20 trailing zero-padding rule applies).
 
 ## Decoder algorithm
 
-The complete decoding loop, as implemented by `Decompress` and `DecompressStream`:
+`BlastDecoderCore` is a resumable state machine (`ReadLiteralFlag` → `ReadDictSize` → `TokenLoop` ↔ `DrainPendingCopy` → `StreamBoundary` → `Done` / `Faulted`) that never throws or catches exceptions.
+Logically, decoding proceeds as:
 
 ```
-procedure Decompress(input, output):
-    repeat:
-        DecompressStream()
-    while input has unread bytes
+procedure DecodeStream(input, output):
+    window.reset()
+    lit = readByte()
+    if lit > 1: fault InvalidLiteralFlag
+    k = readByte()
+    if k < 4 or k > 6: fault InvalidDictionarySize
 
-procedure DecompressStream():
-    window.reset()                            // via the previous stream's final flush
-    lit = bits(8)
-    if lit > 1: error "Literal flag not zero or one"
-    k = bits(8)
-    if k < 4 or k > 6: error "Dictionary size not in 4..6"
-
-    try:
-        loop:
-            if bitbuffer == 0 and input has no unread bytes:
-                break
-            if bits(1) == 0:
-                if lit == 1: byte = decode(LITERAL)
-                else:        byte = bits(8)
-                window.append(byte)
-            else:
-                sym    = decode(LENGTH)
-                length = base[sym] + bits(extraBits[sym])
-                if length == 519: break
-                e      = (length == 2) ? 2 : k
-                dist   = (decode(DISTANCE) << e) + bits(e) + 1
-                if dist > bytes output so far in this stream:
-                    error "Distance is too far back"
-                window.copy(dist, length)
-    finally:
-        flush all buffered output
-        bitbuffer = 0, bitcount = 0           // padding bits are discarded
+    loop:
+        if bitcount == 0 and input exhausted:
+            if not isFinalBlock: return NeedMoreInput
+            if allowMissingEndMarker: finish stream
+            else: fault UnexpectedEndOfInput
+        if peekBit() == 0:
+            if lit == 1: byte = tableDecode(LITERAL)
+            else:        byte = readBits(8)
+            // If insufficient bits remain: NeedMoreInput, or clean Done on 1..7 zero bits at EOF
+            emit(byte)
+        else:
+            (baseLen, extraBits) = tableDecode(LENGTH)
+            length = baseLen + readBits(extraBits)
+            if length == 519:
+                rewindWholePrefetchedBytes()
+                clearBitBuffer()
+                enter StreamBoundary
+            e    = (length == 2) ? 2 : k
+            dist = (tableDecode(DISTANCE) << e) + readBits(e) + 1
+            if dist > bytes output so far in this stream:
+                fault DistanceTooFarBack
+            copy(dist, length)    // suspends in DrainPendingCopy if output fills mid-copy
 ```
 
-`bits(n)` reads an `n`-bit plain integer field, LSB first.
-`decode(T)` decodes one Huffman symbol with table `T`.
+`BlastDecoder.Decompress()` drives `BlastDecoderCore.Decode` in a loop using pooled input, output and window buffers, writes every produced byte to the destination stream before handling `InvalidData`, and maps `BlastErrorReason` to `BlastException`.
 
 ## Errors
 
-All errors are reported as `Blast.BlastException`.
-The message identifies the cause.
+Inside `BlastDecoderCore`, errors are reported via `DecodeStatus.InvalidData` and `BlastErrorReason` without throwing or catching exceptions.
+`BlastDecoder.Decompress()` translates `BlastErrorReason` to `Blast.BlastException` with the exact message identifying the cause:
 
-| Message | Cause | `blast.c` return code |
-|---|---|---:|
-| `Ran out of input before completing decompression` | Input ended in the middle of a stream | 2 |
-| `Literal flag not zero or one` | Header byte 0 is greater than 1 | -1 |
-| `Dictionary size not in 4..6` | Header byte 1 is not 4, 5 or 6 | -2 |
-| `Distance is too far back` | A distance reaches before the start of the current stream's output | -3 |
+| `BlastErrorReason` | `BlastException` message | Cause | `blast.c` return code |
+|---|---|---|---|
+| `UnexpectedEndOfInput` | `Ran out of input before completing decompression` | Input ended in the middle of a stream | 2 |
+| `InvalidLiteralFlag` | `Literal flag not zero or one` | Header byte 0 is greater than 1 | -1 |
+| `InvalidDictionarySize` | `Dictionary size not in 4..6` | Header byte 1 is not 4, 5 or 6 | -2 |
+| `DistanceTooFarBack` | `Distance is too far back` | A distance reaches before the start of the current stream's output | -3 |
 
 `BlastException.OutputMessage` is defined but never raised.
 Write failures on the destination stream propagate as the stream's own exceptions.
 
-When an error occurs inside the token loop, the `finally` block still writes all decoded output to the destination stream.
+When `Decode` returns `DecodeStatus.InvalidData`, `bytesWritten` includes every complete symbol decoded prior to the error, and `BlastDecoder.Decompress()` writes those bytes to the destination stream before throwing `BlastException`.
 The destination therefore holds every byte decoded before the error.
 
 ## Implementation behaviour
@@ -466,7 +428,7 @@ These points describe behaviour specific to this implementation, or easily overl
   This handles files made by concatenating separately compressed streams.
 - **Byte alignment between streams.**
   Each new stream header starts on a byte boundary.
-  `BitStream.FlushBits` clears both the bit buffer and the bit count.
+  At an end-of-stream marker, whole prefetched bytes are rewound into `bytesConsumed` and the remaining intra-byte padding bits in the bit buffer are cleared.
   The padding bits are discarded and cannot affect the next header.
   Padding is not validated: zero and non-zero padding decode identically.
 - **Truncated streams.**
@@ -486,8 +448,8 @@ These points describe behaviour specific to this implementation, or easily overl
   A single trailing `0x00` is a valid literal-mode byte, so it raises "Ran out of input before completing decompression".
   The output decoded so far has already been flushed when this happens.
 - **Distance check.**
-  The check compares the distance with the current buffer position.
-  Once the window has shifted, the position is at least 4096, so any encodable distance passes.
+  The check compares the distance with the per-stream output count (clamped at 4096 once the window is full).
+  Once 4096 bytes have been produced in the current stream, any encodable distance passes.
   This matches `blast.c`, which checks distances only before its first output flush.
 - **Output chunking.**
   Output is written in chunks of variable size, not the fixed 4096-byte chunks of `blast.c`.

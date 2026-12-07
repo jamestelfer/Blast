@@ -10,6 +10,7 @@ using System.Reflection;
 using System.Runtime.Versioning;
 using System.Text;
 using Blast;
+using Blast.Core;
 using Shouldly;
 using Xunit;
 
@@ -119,16 +120,25 @@ namespace BlastTests
         [Fact]
         public void internal_types_remain_accessible_to_tests()
         {
-            var inputBuffer = new InputBuffer(new MemoryStream(new byte[] { 0x41 }));
-            var bitStream = new BitStream(inputBuffer);
+            var core = BlastDecoderCore.Create();
+            byte[] input = { 0x00, 0x04, 0x82, 0x00 };
+            byte[] output = new byte[4];
 
-            inputBuffer.IsInputRemaining().ShouldBeTrue();
-            bitStream.GetBits(8).ShouldBe(0x41);
-            HuffmanTable.MAX_BITS.ShouldBe(13);
+            DecodeStatus status = core.Decode(input, output, out int consumed, out int written, isFinalBlock: true);
 
-            typeof(InputBuffer).IsNotPublic.ShouldBeTrue();
-            typeof(BitStream).IsNotPublic.ShouldBeTrue();
-            typeof(HuffmanTable).IsNotPublic.ShouldBeTrue();
+            status.ShouldBe(DecodeStatus.Done);
+            consumed.ShouldBe(input.Length);
+            written.ShouldBe(1);
+            output[0].ShouldBe((byte)'A');
+            core.ErrorReason.ShouldBe(BlastErrorReason.None);
+            core.Dispose();
+
+            HuffmanTables.MaxBits.ShouldBe(13);
+
+            typeof(BlastDecoderCore).IsNotPublic.ShouldBeTrue();
+            typeof(DecodeStatus).IsNotPublic.ShouldBeTrue();
+            typeof(BlastErrorReason).IsNotPublic.ShouldBeTrue();
+            typeof(HuffmanTables).IsNotPublic.ShouldBeTrue();
         }
 
         [Fact]
