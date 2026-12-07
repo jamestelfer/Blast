@@ -1,0 +1,11 @@
+# zizmor policy for GitHub Actions workflows.
+#
+# Every third-party action is pinned to a full commit SHA.
+# Shared reusable workflows from chinmina/.github track the reviewed
+# @verified-actions branch by design.
+rules:
+  unpinned-uses:
+    config:
+      policies:
+        chinmina/*: ref-pin
+        "*": hash-pin

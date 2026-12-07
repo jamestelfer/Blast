@@ -5,6 +5,7 @@ TestResults/
 BenchmarkDotNet.Artifacts/
 artifacts/
 *.nupkg
+*.snupkg
 bin/
 obj/
 */test-files/.output/

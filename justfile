@@ -43,19 +43,30 @@ bench-netstandard *args:
 bench-quick-netstandard *args:
     just bench-netstandard --job short {{args}}
 
-# Pack the NuGet package and verify it contains both netstandard2.0 and net10.0 assemblies
-pack: restore
+# Pack the NuGet package (optionally overriding the version) and verify its contents
+pack version="": restore
     #!/usr/bin/env bash
     set -euo pipefail
     rm -rf artifacts/pack
-    dotnet pack Blast/Blast.csproj --configuration Release --no-restore --output artifacts/pack
+    pack_args=(--configuration Release --no-restore --output artifacts/pack)
+    if [[ -n "{{version}}" ]]; then
+        pack_args+=("-p:Version={{version}}")
+    fi
+    dotnet pack Blast/Blast.csproj "${pack_args[@]}"
     shopt -s nullglob
     nupkg=(artifacts/pack/*.nupkg)
+    snupkg=(artifacts/pack/*.snupkg)
     test "${#nupkg[@]}" -eq 1
+    test "${#snupkg[@]}" -eq 1
     entries="$(zipinfo -1 "${nupkg[0]}")"
     grep -qx 'lib/netstandard2\.0/Blast\.dll' <<< "$entries"
     grep -qx 'lib/net10\.0/Blast\.dll' <<< "$entries"
-    echo "Verified ${nupkg[0]} contains lib/netstandard2.0/Blast.dll and lib/net10.0/Blast.dll"
+    grep -qx 'README\.md' <<< "$entries"
+    echo "Verified ${nupkg[0]} and ${snupkg[0]} contain netstandard2.0, net10.0, and README.md"
+
+# Audit GitHub Actions workflows with zizmor in a pinned Docker container
+lint-workflows:
+    docker run --rm -v "$PWD:/repo:ro" -w /repo ghcr.io/zizmorcore/zizmor:1.33.1@sha256:ecd3ffe6158de1322e05a044ed43749bee12b1dccb7e1a7859bc6ac4b2a1c516 --offline .github
 
 # Remove build output
 clean:

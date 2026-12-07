@@ -3,14 +3,27 @@
   <PropertyGroup>
     <TargetFrameworks>netstandard2.0;net10.0</TargetFrameworks>
 
-    <PackageId>BlastDecompressor</PackageId>
-    <Title>Blast Decompressor</Title>
-    <Description>A port of the PkWare Blast compression algorithm based on the C implementation
-    by Mark Adler.</Description>
-    <PackageVersion>0.1-pre</PackageVersion>
+    <PackageId>Blast</PackageId>
+    <Title>Blast</Title>
+    <Authors>James Telfer</Authors>
+    <Description>C# decompressor for the PKWare DCL implode compression format, ported from Mark Adler's blast.c.</Description>
+    <PackageTags>pkware;dcl;implode;blast;decompression;compression;datasus</PackageTags>
+    <PackageProjectUrl>https://github.com/jamestelfer/Blast</PackageProjectUrl>
+    <RepositoryUrl>https://github.com/jamestelfer/Blast.git</RepositoryUrl>
+    <RepositoryType>git</RepositoryType>
+    <PackageReadmeFile>README.md</PackageReadmeFile>
     <PackageLicenseExpression>Apache-2.0</PackageLicenseExpression>
+    <PublishRepositoryUrl>true</PublishRepositoryUrl>
+    <EmbedUntrackedSources>true</EmbedUntrackedSources>
+    <IncludeSymbols>true</IncludeSymbols>
+    <SymbolPackageFormat>snupkg</SymbolPackageFormat>
+    <ContinuousIntegrationBuild Condition="'$(GITHUB_ACTIONS)' == 'true'">true</ContinuousIntegrationBuild>
     <RestorePackagesWithLockFile>true</RestorePackagesWithLockFile>
   </PropertyGroup>
+
+  <ItemGroup>
+    <None Include="../README.md" Pack="true" PackagePath="\" />
+  </ItemGroup>
 
   <ItemGroup>
     <InternalsVisibleTo Include="BlastTest" />
