@@ -1,0 +1,101 @@
+// Copyright (c) 2012 James Telfer, released under the Apache 2.0 license:
+// see http://www.apache.org/licenses/LICENSE-2.0.html.
+
+#nullable enable
+
+using System;
+using System.Buffers;
+using Blast.Core;
+
+namespace Blast
+{
+    public static partial class BlastCodec
+    {
+        /// <summary>
+        /// Attempts to decompress <paramref name="source"/> into <paramref name="destination"/>.
+        /// Never throws: returns <see langword="false"/> with <paramref name="bytesWritten"/> set to 0
+        /// when <paramref name="destination"/> is too small, when <paramref name="source"/> is invalid
+        /// or truncated, or when <paramref name="options"/> is invalid. A <see langword="null"/>
+        /// <paramref name="options"/> reference uses <see cref="BlastDecompressOptions.Default"/>.
+        /// </summary>
+        public static bool TryDecompress(
+            ReadOnlySpan<byte> source,
+            Span<byte> destination,
+            out int bytesWritten,
+            BlastDecompressOptions? options = null)
+        {
+            if (!BlastDecompressOptions.TryValidate(options, out BlastDecompressOptions effective))
+            {
+                bytesWritten = 0;
+                return false;
+            }
+
+            BlastDecoderCore core = BlastDecoderCore.Create(
+                window: null,
+                multiStream: effective.AllowConcatenatedStreams,
+                allowMissingEndMarker: effective.AllowMissingEndMarker);
+
+            DecodeStatus status = core.Decode(
+                source,
+                destination,
+                out _,
+                out int written,
+                isFinalBlock: true);
+
+            core.Dispose();
+
+            if (status == DecodeStatus.Done)
+            {
+                bytesWritten = written;
+                return true;
+            }
+
+            bytesWritten = 0;
+            return false;
+        }
+
+        /// <summary>
+        /// Low-level, exception-free span decompression returning an <see cref="OperationStatus"/>.
+        /// Never throws: invalid <paramref name="options"/> return
+        /// <see cref="OperationStatus.InvalidData"/> with <paramref name="bytesConsumed"/> and
+        /// <paramref name="bytesWritten"/> set to 0. A <see langword="null"/>
+        /// <paramref name="options"/> reference uses <see cref="BlastDecompressOptions.Default"/>.
+        /// </summary>
+        public static OperationStatus Decompress(
+            ReadOnlySpan<byte> source,
+            Span<byte> destination,
+            out int bytesConsumed,
+            out int bytesWritten,
+            BlastDecompressOptions? options = null)
+        {
+            if (!BlastDecompressOptions.TryValidate(options, out BlastDecompressOptions effective))
+            {
+                bytesConsumed = 0;
+                bytesWritten = 0;
+                return OperationStatus.InvalidData;
+            }
+
+            BlastDecoderCore core = BlastDecoderCore.Create(
+                window: null,
+                multiStream: effective.AllowConcatenatedStreams,
+                allowMissingEndMarker: effective.AllowMissingEndMarker);
+
+            DecodeStatus status = core.Decode(
+                source,
+                destination,
+                out bytesConsumed,
+                out bytesWritten,
+                isFinalBlock: true);
+
+            core.Dispose();
+
+            return status switch
+            {
+                DecodeStatus.Done => OperationStatus.Done,
+                DecodeStatus.OutputFull => OperationStatus.DestinationTooSmall,
+                DecodeStatus.NeedMoreInput => OperationStatus.NeedMoreData,
+                _ => OperationStatus.InvalidData
+            };
+        }
+    }
+}

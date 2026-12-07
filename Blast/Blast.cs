@@ -47,7 +47,7 @@ using Blast.Core;
 
 namespace Blast
 {
-    public class BlastDecoder
+    public partial class BlastDecoder
     {
         public const int MAX_WIN = 4096;
 
@@ -56,6 +56,8 @@ namespace Blast
 
         private readonly Stream _inputStream;
         private readonly Stream _outputStream;
+        private readonly bool _allowConcatenatedStreams;
+        private readonly bool _allowMissingEndMarker;
 
         /// <summary>
         /// <para>Initialises a decoder that reads PKWare DCL implode data from
@@ -66,6 +68,8 @@ namespace Blast
         {
             _inputStream = inputStream;
             _outputStream = outputStream;
+            _allowConcatenatedStreams = true;
+            _allowMissingEndMarker = true;
         }
 
         /// <summary>
@@ -79,8 +83,8 @@ namespace Blast
 
             BlastDecoderCore core = BlastDecoderCore.Create(
                 window: windowBuffer,
-                multiStream: true,
-                allowMissingEndMarker: true);
+                multiStream: _allowConcatenatedStreams,
+                allowMissingEndMarker: _allowMissingEndMarker);
 
             try
             {
@@ -124,15 +128,7 @@ namespace Blast
                             continue;
 
                         case DecodeStatus.NeedMoreInput:
-                            if (inputCount > 0 && inputOffset > 0)
-                            {
-                                Buffer.BlockCopy(inputBuffer, inputOffset, inputBuffer, 0, inputCount);
-                                inputOffset = 0;
-                            }
-                            else if (inputCount == 0)
-                            {
-                                inputOffset = 0;
-                            }
+                            CompactInputBuffer(inputBuffer, ref inputOffset, inputCount);
 
                             int bytesRead = _inputStream.Read(
                                 inputBuffer,
@@ -160,6 +156,19 @@ namespace Blast
                 ArrayPool<byte>.Shared.Return(windowBuffer, clearArray: false);
                 ArrayPool<byte>.Shared.Return(outputBuffer, clearArray: false);
                 ArrayPool<byte>.Shared.Return(inputBuffer, clearArray: false);
+            }
+        }
+
+        internal static void CompactInputBuffer(byte[] inputBuffer, ref int inputOffset, int inputCount)
+        {
+            if (inputCount > 0 && inputOffset > 0)
+            {
+                Buffer.BlockCopy(inputBuffer, inputOffset, inputBuffer, 0, inputCount);
+                inputOffset = 0;
+            }
+            else if (inputCount == 0)
+            {
+                inputOffset = 0;
             }
         }
 

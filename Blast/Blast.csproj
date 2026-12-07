@@ -23,6 +23,7 @@
   </PropertyGroup>
 
   <ItemGroup Condition="'$(TargetFramework)' == 'netstandard2.0'">
+    <Compile Remove="Modern\**\*.cs" />
     <PackageReference Include="System.Memory" Version="4.6.3" />
   </ItemGroup>
 

@@ -18,4 +18,8 @@
     <ProjectReference Include="..\Blast\Blast.csproj" SetTargetFramework="TargetFramework=$(BlastTargetFramework)" PrivateAssets="all" Condition="'$(BlastTargetFramework)' != ''" />
   </ItemGroup>
 
+  <PropertyGroup Condition="'$(BlastTargetFramework)' == 'netstandard2.0'">
+    <DefineConstants>$(DefineConstants);BLAST_NETSTANDARD20</DefineConstants>
+  </PropertyGroup>
+
 </Project>
