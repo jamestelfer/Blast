@@ -32,7 +32,7 @@ new BlastDecoder(input, output).Decompress();
 
 ## .NET version support
 
-The `Blast` package multi-targets `netstandard2.0` and `net10.0`:
+The `Blast` package multi-targets `netstandard2.0`, `net8.0` and `net10.0`:
 
 - **`net10.0`**: .NET 10 and later (no external dependencies) — includes the compatible
   `BlastDecoder` / `BlastException` API plus asynchronous decoding, `BlastDecompressionStream`,
@@ -40,6 +40,8 @@ The `Blast` package multi-targets `netstandard2.0` and `net10.0`:
   `BlastInputFormat.DatasusDbc`, and the clean-room implode encoder (`BlastCompressionStream`,
   `BlastCodec.Compress` / `TryCompress`, `BlastCompressOptions`, `BlastLiteralMode`,
   `BlastDictionarySize`)
+- **`net8.0`**: .NET 8 and 9, including Godot 4 .NET projects (no external dependencies) — the
+  same public API as `net10.0`, built from the same source
 - **`netstandard2.0`**: .NET Framework 4.6.1+, .NET Core 2.0+, and other .NET Standard 2.0-compatible
   runtimes (depends on `System.Memory`) — exposes the compatible `BlastDecoder` / `BlastException` API
 

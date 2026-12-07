@@ -10,7 +10,7 @@ It serves as the technical plan for sub-issues #24 to #28 under #29, keeping imp
 ### Compatibility and scope
 
 - **Frozen legacy surface.** `Blast.BlastDecoder` (`MAX_WIN = 4096`, `BlastDecoder(Stream, Stream)`, `Decompress()`) and `Blast.BlastException` (its three constructors and five message constants) remain source- and binary-compatible across both target frameworks.
-- **Target split.** `netstandard2.0` exposes only that compatible surface, supporting .NET Framework and older runtimes. `net10.0` exposes the compatible surface plus the modern async, stream, in-memory, DATASUS `.dbc` and encoder APIs.
+- **Target split.** `netstandard2.0` exposes only that compatible surface, supporting .NET Framework and older runtimes. `net8.0` and `net10.0` both expose the compatible surface plus the modern async, stream, in-memory, DATASUS `.dbc` and encoder APIs, from the same source.
 - **Single core.** One internal, resumable, span-based decoder core backs both targets and every decompression entry point. No exception is thrown or caught inside the core.
 - **Specification fidelity.** The wire format is governed by `docs/blast-protocol.md`, which is not altered to fit code. The clean-room encoder (#28) is written solely from `docs/blast-protocol.md` without reading any third-party encoder source.
 - **No throughput regressions.** Neither target may regress below the baseline recorded in `docs/benchmarks/baseline.md` (`c34e337`).
@@ -25,13 +25,13 @@ Measurements on the arm64 reference host (Raspberry Pi 5, Cortex-A76, .NET 10.0.
    - ASCII streams drop to **19.67 MB/s** (`random-64k.ascii-4096`, nearly 6× slower than binary) and **55.12 MB/s** (`mixed-256k.ascii-4096`), because every ASCII literal passes through `TryDecodeLiteral` one bit at a time.
    - Typical prose (`lorem-medium`, `lorem-large`) sits at **66–90 MB/s** across both modes and dictionary sizes; copy-dominated runs (`run-100k.binary-4096`) reach **2,925 MB/s**; the real-world DATASUS payload (`datasus-stac2401`, 685,627 B) decodes at **345.17 MB/s**.
 
-## 2. Multi-targeting (`netstandard2.0` and `net10.0`)
+## 2. Multi-targeting (`netstandard2.0`, `net8.0` and `net10.0`)
 
 ### Project and package layout
 
-`Blast/Blast.csproj` changes from `<TargetFramework>netstandard2.0</TargetFramework>` to `<TargetFrameworks>netstandard2.0;net10.0</TargetFrameworks>`.
-The NuGet package (`BlastDecompressor`) automatically packs both `lib/netstandard2.0/Blast.dll` and `lib/net10.0/Blast.dll`.
-Consumers on .NET 10+ resolve the `net10.0` asset; consumers on .NET Framework 4.6.1+ or .NET Standard 2.0–compatible runtimes resolve `netstandard2.0`.
+`Blast/Blast.csproj` changes from `<TargetFramework>netstandard2.0</TargetFramework>` to `<TargetFrameworks>netstandard2.0;net8.0;net10.0</TargetFrameworks>`.
+The NuGet package (`BlastDecompressor`) automatically packs `lib/netstandard2.0/Blast.dll`, `lib/net8.0/Blast.dll` and `lib/net10.0/Blast.dll`.
+Consumers on .NET 10+ resolve the `net10.0` asset; consumers on .NET 8 and 9 resolve `net8.0`; consumers on .NET Framework 4.6.1+ or .NET Standard 2.0–compatible runtimes resolve `netstandard2.0`.
 
 ```text
 Blast/
@@ -42,7 +42,7 @@ Blast/
     SlidingWindow.cs            # 4 KB circular window / copy helpers (if separated)
   Blast.cs                      # Public BlastDecoder (both TFMs); net10.0 async partial
   BlastException.cs             # Public exception + message constants (both TFMs)
-  Modern/                       # Compiled only when $(TargetFramework) == 'net10.0'
+  Modern/                       # Excluded only when $(TargetFramework) == 'netstandard2.0'
     BlastCodec.cs               # Static in-memory helpers
     BlastDecompressionStream.cs # Readable decompressing Stream
     BlastDecompressOptions.cs   # Options (DBC input, multi-stream, end-marker handling)

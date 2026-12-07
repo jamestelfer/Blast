@@ -43,6 +43,15 @@ bench-netstandard *args:
 bench-quick-netstandard *args:
     just bench-netstandard --job short {{args}}
 
+# Run decompression benchmarks against the net8.0 build (hosted on the .NET 10 runtime)
+bench-net8 *args:
+    BlastTargetFramework=net8.0 dotnet restore BlastBenchmarks/BlastBenchmarks.csproj --locked-mode
+    BlastTargetFramework=net8.0 dotnet run --project BlastBenchmarks --configuration Release --no-restore -- {{args}}
+
+# Run a quick benchmark pass against the net8.0 build
+bench-quick-net8 *args:
+    just bench-net8 --job short {{args}}
+
 # Pack the NuGet package (optionally overriding the version) and verify its contents
 pack version="": restore
     #!/usr/bin/env bash
@@ -60,9 +69,10 @@ pack version="": restore
     test "${#snupkg[@]}" -eq 1
     entries="$(zipinfo -1 "${nupkg[0]}")"
     grep -qx 'lib/netstandard2\.0/Blast\.dll' <<< "$entries"
+    grep -qx 'lib/net8\.0/Blast\.dll' <<< "$entries"
     grep -qx 'lib/net10\.0/Blast\.dll' <<< "$entries"
     grep -qx 'README\.md' <<< "$entries"
-    echo "Verified ${nupkg[0]} and ${snupkg[0]} contain netstandard2.0, net10.0, and README.md"
+    echo "Verified ${nupkg[0]} and ${snupkg[0]} contain netstandard2.0, net8.0, net10.0, and README.md"
 
 # Audit GitHub Actions workflows with zizmor in a pinned Docker container
 lint-workflows:

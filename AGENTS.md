@@ -1,7 +1,8 @@
 # AGENTS.md
 
 C# decompressor for the PKWare DCL "implode" format (a port of Mark Adler's `blast.c`).
-The library targets `netstandard2.0`; tests run on .NET 10.
+The library targets `netstandard2.0` (.NET Framework and older runtimes, compatible API only), `net8.0` (.NET 8 and 9) and `net10.0` (.NET 10 and later); `net8.0` and `net10.0` share the full modern API.
+Tests run on the .NET 10 SDK, with `BlastTest` running on both the .NET 8 and .NET 10 runtimes.
 Tool versions are pinned in `mise.toml`, and recipes live in the `justfile` (`just --list`).
 
 ## Rules

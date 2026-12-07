@@ -26,6 +26,8 @@ namespace BlastTests
         private static readonly string ExpectedTargetFramework =
 #if BLAST_NETSTANDARD20
             ".NETStandard,Version=v2.0";
+#elif NET8_0
+            ".NETCoreApp,Version=v8.0";
 #else
             ".NETCoreApp,Version=v10.0";
 #endif
