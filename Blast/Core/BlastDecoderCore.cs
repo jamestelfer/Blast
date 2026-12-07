@@ -30,7 +30,8 @@ namespace Blast.Core
         {
             SlowPath = 0,
             EndOfStream = 1,
-            Fault = 2
+            Fault = 2,
+            WindowCopy = 3
         }
 
         // Marker types that specialise the hot loop per literal mode and output mode.
@@ -330,7 +331,7 @@ namespace Blast.Core
             int histBase = streamOutStart - _streamOutputCount;
 
             // Hot loop: guaranteed >= 8 unread input bytes and enough free output for the longest copy.
-            if (input.Length - inPos >= 8 && output.Length - outPos >= MaxCopyLength + ScratchCopyOvershoot)
+            while (input.Length - inPos >= 8 && output.Length - outPos >= MaxCopyLength + ScratchCopyOvershoot)
             {
                 FastExit exit;
                 if (_codedLiterals)
@@ -346,6 +347,16 @@ namespace Blast.Core
                         : RunFastLoop<BinaryLiterals, ExactOutput>(input, output, ref inPos, ref outPos, streamOutStart, histBase);
                 }
 
+                if (exit == FastExit.WindowCopy)
+                {
+                    // The fast loop stays call-free by handing copies that reach into the history
+                    // window back here; the token is already consumed and its distance validated.
+                    outPos = CopyFromWindowAndOutput(output, outPos, streamOutStart, _pendingDistance, _pendingLength);
+                    _pendingDistance = 0;
+                    _pendingLength = 0;
+                    continue;
+                }
+
                 if (exit == FastExit.EndOfStream)
                 {
                     return DecodeStatus.Done;
@@ -355,6 +366,8 @@ namespace Blast.Core
                 {
                     return DecodeStatus.InvalidData;
                 }
+
+                break;
             }
 
             return RunSlowLoop(input, output, ref inPos, ref outPos, streamOutStart, histBase, isFinalBlock);
@@ -511,19 +524,16 @@ namespace Blast.Core
                     continue;
                 }
 
-                if (copyDistance > outPos - histBase)
-                {
-                    exit = FastExit.Fault;
-                    break;
-                }
-
-                outPos = CopyFromWindowAndOutput(output, outPos, streamOutStart, copyDistance, copyLength);
+                exit = copyDistance > outPos - histBase ? FastExit.Fault : FastExit.WindowCopy;
+                _pendingDistance = copyDistance;
+                _pendingLength = copyLength;
+                break;
             }
 
             inPosRef = inPos;
             outPosRef = outPos;
 
-            if (exit == FastExit.SlowPath)
+            if (exit == FastExit.SlowPath || exit == FastExit.WindowCopy)
             {
                 _bitBuffer = bitBuf;
                 _bitCount = bitCount;
@@ -535,6 +545,8 @@ namespace Blast.Core
             else
             {
                 // Fault: commit all bytes decoded before this invalid token.
+                _pendingDistance = 0;
+                _pendingLength = 0;
                 CommitWindow(output, streamOutStart, outPos, histBase);
                 _bitBuffer = bitBuf;
                 _bitCount = bitCount;
@@ -985,7 +997,7 @@ namespace Blast.Core
                 return;
             }
 
-            CopyNearMatch(ref dst, distance, length);
+            CopyNearMatch<TOutput>(ref dst, distance, length);
         }
 
         /// <summary>
@@ -1016,31 +1028,53 @@ namespace Blast.Core
         }
 
         /// <summary>
-        /// Exact copy for distances 1..7, where the source overlaps the bytes being written.
-        /// Never writes past the end of the copy.
+        /// Copy for distances 1..7, where the source overlaps the bytes being written. Call-free so
+        /// that the hot loop keeps its state in registers. Scratch mode may write up to 15 bytes past
+        /// the end of a distance-1 run; exact mode never writes past the end.
         /// </summary>
-        private static void CopyNearMatch(ref byte dst, int distance, int length)
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private static void CopyNearMatch<TOutput>(ref byte dst, int distance, int length)
+            where TOutput : struct
         {
             if (distance == 1)
             {
                 byte fill = Unsafe.Subtract(ref dst, 1);
-                if (length >= 8)
+                ulong pattern = fill * 0x0101010101010101UL;
+                if (typeof(TOutput) == typeof(ScratchOutput))
                 {
-                    if (length <= 16)
+                    int i = 0;
+                    do
                     {
-                        ulong pattern = fill * 0x0101010101010101UL;
-                        Unsafe.WriteUnaligned(ref dst, pattern);
-                        Unsafe.WriteUnaligned(ref Unsafe.Add(ref dst, length - 8), pattern);
-                        return;
+                        Unsafe.WriteUnaligned(ref Unsafe.Add(ref dst, i), pattern);
+                        Unsafe.WriteUnaligned(ref Unsafe.Add(ref dst, i + 8), pattern);
+                        i += 16;
                     }
+                    while (i < length);
 
-                    Unsafe.InitBlockUnaligned(ref dst, fill, (uint)length);
                     return;
                 }
 
-                for (int i = 0; i < length; i++)
+                if (length >= 8)
                 {
-                    Unsafe.Add(ref dst, i) = fill;
+                    int i = 0;
+                    while (length - i > 8)
+                    {
+                        Unsafe.WriteUnaligned(ref Unsafe.Add(ref dst, i), pattern);
+                        i += 8;
+                    }
+
+                    Unsafe.WriteUnaligned(ref Unsafe.Add(ref dst, length - 8), pattern);
+                }
+                else if (length >= 4)
+                {
+                    Unsafe.WriteUnaligned(ref dst, (uint)pattern);
+                    Unsafe.WriteUnaligned(ref Unsafe.Add(ref dst, length - 4), (uint)pattern);
+                }
+                else
+                {
+                    dst = fill;
+                    Unsafe.Add(ref dst, 1) = fill;
+                    Unsafe.Add(ref dst, length - 1) = fill;
                 }
 
                 return;
@@ -1054,17 +1088,20 @@ namespace Blast.Core
             int head = stride - distance;
             if (length < head + 8)
             {
-                for (int i = 0; i < length; i++)
+                int j = 0;
+                do
                 {
-                    Unsafe.Add(ref dst, i) = Unsafe.Add(ref src, i);
+                    Unsafe.Add(ref dst, j) = Unsafe.Add(ref src, j);
+                    j++;
                 }
+                while (j < length);
 
                 return;
             }
 
-            for (int i = 0; i < head; i++)
+            for (int j = 0; j < head; j++)
             {
-                Unsafe.Add(ref dst, i) = Unsafe.Add(ref src, i);
+                Unsafe.Add(ref dst, j) = Unsafe.Add(ref src, j);
             }
 
             ref byte strideSrc = ref Unsafe.Subtract(ref dst, stride);
@@ -1132,6 +1169,7 @@ namespace Blast.Core
         /// Copies a match whose source starts in the circular history window (and may continue into
         /// the current output span). Returns the advanced output position.
         /// </summary>
+        [MethodImpl(MethodImplOptions.NoInlining)]
         private int CopyFromWindowAndOutput(
             Span<byte> output,
             int outPos,
