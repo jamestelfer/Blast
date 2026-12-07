@@ -22,6 +22,9 @@ The implode encoder is different: it is not a port.
 The implode encoder is a clean-room implementation written solely from
 [docs/blast-protocol.md](docs/blast-protocol.md). That specification, including the
 match-finding and match-selection algorithm in its encoder guidance, was written from
-PKLib's `implode.c` by Ladislav Zezula (part of [StormLib](https://github.com/ladislav-zezula/StormLib),
-MIT licence). The encoder was written without reference to that code, and contains no
-StormLib code.
+PKLib's excellent `implode.c` implementation by Ladislav Zezula (part of
+[StormLib](https://github.com/ladislav-zezula/StormLib), MIT licence). The encoder was
+written without reference to that code, and contains no StormLib code.
+
+This project is very appreciative of the original work and gladly credits Ladislav
+Zezula's excellent implementation, without which this encoder would not exist.
