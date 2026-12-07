@@ -4,7 +4,8 @@ A C# compressor and decompressor for the PKWare Data Compression Library (DCL) "
 format (often distributed as `implode.dll`). The decompressor is ported from
 [Mark Adler's](https://github.com/madler/) C implementation (`blast.c`, 2003); the format
 was originally reverse-engineered by Ben Rudiak-Gould in 2001. On `net10.0`, Blast also
-includes a clean-room implode encoder written from [docs/blast-protocol.md](docs/blast-protocol.md)
+includes a clean-room implode encoder written from [docs/blast-protocol.md](docs/blast-protocol.md),
+a specification derived from PKLib's excellent `implode.c` implementation by Ladislav Zezula (see [LICENSE.md](LICENSE.md)),
 and direct DATASUS `.dbc` decoding.
 
 ## Quickstart
