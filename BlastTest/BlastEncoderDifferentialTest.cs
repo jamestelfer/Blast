@@ -236,8 +236,8 @@ namespace BlastTests
         private static void CheckMatchFinder(byte[] data, int dictSize, Random rng, bool stride)
         {
             const int Hash3Size = 1 << 13;
-            int[] tables = new int[Hash3Size + 8192];
-            ushort[] pairs = new ushort[1 << 16];
+            int[] tables = new int[Hash3Size + 4096];
+            byte[] pairs = new byte[1 << 16];
 
             // Garbage in the chain links and pair table must never influence the result.
             for (int i = Hash3Size; i < tables.Length; i++)
@@ -247,7 +247,7 @@ namespace BlastTests
 
             for (int i = 0; i < pairs.Length; i++)
             {
-                pairs[i] = (ushort)rng.Next(0, 65536);
+                pairs[i] = (byte)rng.Next(0, 256);
             }
 
             tables.AsSpan(0, Hash3Size).Fill(-1);
@@ -255,7 +255,7 @@ namespace BlastTests
             ref byte buf = ref MemoryMarshal.GetArrayDataReference(data);
             ref int head3 = ref MemoryMarshal.GetArrayDataReference(tables);
             ref int chain = ref tables[Hash3Size];
-            ref ushort pairRef = ref MemoryMarshal.GetArrayDataReference(pairs);
+            ref byte pairRef = ref MemoryMarshal.GetArrayDataReference(pairs);
 
             int q = 0;
             while (q < data.Length)

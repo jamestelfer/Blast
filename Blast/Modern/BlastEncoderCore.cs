@@ -50,19 +50,22 @@ namespace Blast
         private const int BufferCapacity = MaxDictSize + BlockSize + LookaheadMargin; // 8,712 bytes
 
         // 3-byte hash chain: heads indexed by hash, links indexed by absolute position modulo
-        // ChainSize. ChainSize exceeds the 4,096-byte window, so a link read for any position
-        // inside the window was written when that position was inserted.
+        // ChainSize. Positions are inserted only up to the current position and links are read
+        // only inside the window of at most ChainSize bytes, so a link read for a position was
+        // written when that position was inserted and not yet overwritten.
         private const int Hash3Bits = 13;
         private const int Hash3Size = 1 << Hash3Bits;
-        private const int ChainSize = 8192;
+        private const int ChainSize = MaxDictSize;
         private const int ChainMask = ChainSize - 1;
         private const int TableSize = Hash3Size + ChainSize;
 
-        // Most recent absolute position (low 16 bits) of every exact byte pair.
+        // Low 8 bits of the most recent absolute position of every exact byte pair. Only
+        // distances 1..256 are ever accepted, and those are recovered exactly from 8 bits.
         private const int PairTableSize = 1 << 16;
 
         // Absolute positions are renormalised by a multiple of 65,536 once the buffer origin
-        // passes this value, so they never overflow and pair-table low bits stay consistent.
+        // passes this value, so they never overflow and chain slots and pair-table low bits stay
+        // consistent.
         private const int DefaultRenormaliseThreshold = 1 << 30;
 
         // Minimum copy length emitted immediately without one-byte lazy lookahead
@@ -94,7 +97,7 @@ namespace Blast
         // positions, so sliding the buffer needs no table rebasing.
         private byte[]? _buf;
         private int[]? _tables;
-        private ushort[]? _pairs;
+        private byte[]? _pairs;
         private int _pos;
         private int _bufEnd;
         private int _base;
@@ -175,11 +178,11 @@ namespace Blast
                 ArrayPool<int>.Shared.Return(tables, clearArray: false);
             }
 
-            ushort[]? pairs = _pairs;
+            byte[]? pairs = _pairs;
             if (pairs is not null)
             {
                 _pairs = null;
-                ArrayPool<ushort>.Shared.Return(pairs, clearArray: false);
+                ArrayPool<byte>.Shared.Return(pairs, clearArray: false);
             }
         }
 
@@ -377,7 +380,7 @@ namespace Blast
 
             // The pair table needs no initialisation: every entry read is validated against the
             // buffered bytes, and an entry can only validate if it was written by this stream.
-            _pairs = ArrayPool<ushort>.Shared.Rent(PairTableSize);
+            _pairs = ArrayPool<byte>.Shared.Rent(PairTableSize);
 
             // Chain links need no initialisation either: a link is only read for a position
             // inside the window, and every such position has been inserted.
@@ -461,7 +464,7 @@ namespace Blast
             ref byte buf = ref MemoryMarshal.GetArrayDataReference(_buf!);
             ref int head3 = ref MemoryMarshal.GetArrayDataReference(_tables!);
             ref int chain = ref Unsafe.Add(ref head3, Hash3Size);
-            ref ushort pairs = ref MemoryMarshal.GetArrayDataReference(_pairs!);
+            ref byte pairs = ref MemoryMarshal.GetArrayDataReference(_pairs!);
             ref byte outRef = ref MemoryMarshal.GetReference(output);
             int outLen = output.Length;
 
@@ -645,6 +648,7 @@ namespace Blast
         /// returns the best match only if its length exceeds the threshold, and 0 otherwise.
         /// Inserts every window position before <paramref name="q"/> into the tables first.
         /// </summary>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         internal static int FindMatch(
             ref byte buf,
             int q,
@@ -655,7 +659,7 @@ namespace Blast
             ref int hashedUpTo,
             ref int head3,
             ref int chain,
-            ref ushort pairs)
+            ref byte pairs)
         {
             int avail = bufEnd - q;
             int qAbs = q + baseAbs;
@@ -757,10 +761,13 @@ namespace Blast
                 return 0;
             }
 
-            // Length 2: the most recent occurrence of the pair, if within distance 256.
+            // Length 2: the most recent occurrence of the pair, if within distance 256. Every
+            // position within 256 bytes has been inserted, so if the most recent occurrence is
+            // that close the low 8 bits give its distance exactly (0 meaning 256); otherwise no
+            // occurrence exists at the computed distance and the byte check rejects it.
             uint pair = b0 | ((uint)Unsafe.Add(ref buf, q + 1) << 8);
-            int dist = (qAbs - Unsafe.Add(ref pairs, (int)pair)) & 0xFFFF;
-            if (dist >= 1 && dist <= HuffmanEncodeTables.MaxLength2Distance && dist <= qAbs &&
+            int dist = ((qAbs - Unsafe.Add(ref pairs, (int)pair) - 1) & 0xFF) + 1;
+            if (dist <= qAbs &&
                 Unsafe.ReadUnaligned<ushort>(ref Unsafe.Add(ref buf, q - dist)) == (ushort)pair)
             {
                 return PackMatch(2, dist);
@@ -781,7 +788,7 @@ namespace Blast
             int baseAbs,
             ref int head3,
             ref int chain,
-            ref ushort pairs)
+            ref byte pairs)
         {
             int r = startAbs - baseAbs;
             uint v = Unsafe.Add(ref buf, r) | ((uint)Unsafe.Add(ref buf, r + 1) << 8);
@@ -791,7 +798,7 @@ namespace Blast
                 ref int head = ref Unsafe.Add(ref head3, (int)Hash3(v));
                 Unsafe.Add(ref chain, c & ChainMask) = head;
                 head = c;
-                Unsafe.Add(ref pairs, (int)(v & 0xFFFF)) = (ushort)c;
+                Unsafe.Add(ref pairs, (int)(v & 0xFFFF)) = (byte)c;
                 v >>= 8;
                 r++;
             }
