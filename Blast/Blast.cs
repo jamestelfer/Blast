@@ -58,6 +58,9 @@ namespace Blast
         private readonly Stream _outputStream;
         private readonly bool _allowConcatenatedStreams;
         private readonly bool _allowMissingEndMarker;
+#if NET
+        private readonly BlastInputFormat _inputFormat;
+#endif
 
         /// <summary>
         /// <para>Initialises a decoder that reads PKWare DCL implode data from
@@ -85,6 +88,10 @@ namespace Blast
                 window: windowBuffer,
                 multiStream: _allowConcatenatedStreams,
                 allowMissingEndMarker: _allowMissingEndMarker);
+#if NET
+            bool useDbc = _inputFormat == BlastInputFormat.DatasusDbc;
+            DbcHeaderReader dbc = useDbc ? DbcHeaderReader.Create() : default;
+#endif
 
             try
             {
@@ -104,12 +111,29 @@ namespace Blast
                         }
                     }
 
+#if NET
+                    DecodeStatus status = useDbc
+                        ? dbc.Decode(
+                            ref core,
+                            inputBuffer.AsSpan(inputOffset, inputCount),
+                            outputBuffer.AsSpan(0, OutputBufferSize),
+                            out int consumed,
+                            out int written,
+                            isFinalBlock)
+                        : core.Decode(
+                            inputBuffer.AsSpan(inputOffset, inputCount),
+                            outputBuffer.AsSpan(0, OutputBufferSize),
+                            out consumed,
+                            out written,
+                            isFinalBlock);
+#else
                     DecodeStatus status = core.Decode(
                         inputBuffer.AsSpan(inputOffset, inputCount),
                         outputBuffer.AsSpan(0, OutputBufferSize),
                         out int consumed,
                         out int written,
                         isFinalBlock);
+#endif
 
                     inputOffset += consumed;
                     inputCount -= consumed;
@@ -146,7 +170,13 @@ namespace Blast
                             continue;
 
                         case DecodeStatus.InvalidData:
+#if NET
+                            throw useDbc
+                                ? dbc.CreateException(core.ErrorReason)
+                                : CreateException(core.ErrorReason);
+#else
                             throw CreateException(core.ErrorReason);
+#endif
                     }
                 }
             }

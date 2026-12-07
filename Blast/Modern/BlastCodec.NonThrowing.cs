@@ -15,8 +15,10 @@ namespace Blast
         /// Attempts to decompress <paramref name="source"/> into <paramref name="destination"/>.
         /// Never throws: returns <see langword="false"/> with <paramref name="bytesWritten"/> set to 0
         /// when <paramref name="destination"/> is too small, when <paramref name="source"/> is invalid
-        /// or truncated, or when <paramref name="options"/> is invalid. A <see langword="null"/>
-        /// <paramref name="options"/> reference uses <see cref="BlastDecompressOptions.Default"/>.
+        /// or truncated (including malformed or truncated DATASUS <c>.dbc</c> framing), or when
+        /// <paramref name="options"/> is invalid (including an undefined <see cref="BlastInputFormat"/>).
+        /// A <see langword="null"/> <paramref name="options"/> reference uses
+        /// <see cref="BlastDecompressOptions.Default"/>.
         /// </summary>
         public static bool TryDecompress(
             ReadOnlySpan<byte> source,
@@ -30,17 +32,28 @@ namespace Blast
                 return false;
             }
 
+            bool useDbc = effective.InputFormat == BlastInputFormat.DatasusDbc;
+
             BlastDecoderCore core = BlastDecoderCore.Create(
                 window: null,
-                multiStream: effective.AllowConcatenatedStreams,
+                multiStream: useDbc ? false : effective.AllowConcatenatedStreams,
                 allowMissingEndMarker: effective.AllowMissingEndMarker);
+            DbcHeaderReader dbc = useDbc ? DbcHeaderReader.Create() : default;
 
-            DecodeStatus status = core.Decode(
-                source,
-                destination,
-                out _,
-                out int written,
-                isFinalBlock: true);
+            DecodeStatus status = useDbc
+                ? dbc.Decode(
+                    ref core,
+                    source,
+                    destination,
+                    out _,
+                    out int written,
+                    isFinalBlock: true)
+                : core.Decode(
+                    source,
+                    destination,
+                    out _,
+                    out written,
+                    isFinalBlock: true);
 
             core.Dispose();
 
@@ -56,9 +69,10 @@ namespace Blast
 
         /// <summary>
         /// Low-level, exception-free span decompression returning an <see cref="OperationStatus"/>.
-        /// Never throws: invalid <paramref name="options"/> return
-        /// <see cref="OperationStatus.InvalidData"/> with <paramref name="bytesConsumed"/> and
-        /// <paramref name="bytesWritten"/> set to 0. A <see langword="null"/>
+        /// Never throws: malformed or truncated input (including DATASUS <c>.dbc</c> framing) and
+        /// invalid <paramref name="options"/> (including an undefined <see cref="BlastInputFormat"/>)
+        /// return <see cref="OperationStatus.InvalidData"/> (with <paramref name="bytesConsumed"/> and
+        /// <paramref name="bytesWritten"/> set to 0 for invalid options). A <see langword="null"/>
         /// <paramref name="options"/> reference uses <see cref="BlastDecompressOptions.Default"/>.
         /// </summary>
         public static OperationStatus Decompress(
@@ -75,17 +89,28 @@ namespace Blast
                 return OperationStatus.InvalidData;
             }
 
+            bool useDbc = effective.InputFormat == BlastInputFormat.DatasusDbc;
+
             BlastDecoderCore core = BlastDecoderCore.Create(
                 window: null,
-                multiStream: effective.AllowConcatenatedStreams,
+                multiStream: useDbc ? false : effective.AllowConcatenatedStreams,
                 allowMissingEndMarker: effective.AllowMissingEndMarker);
+            DbcHeaderReader dbc = useDbc ? DbcHeaderReader.Create() : default;
 
-            DecodeStatus status = core.Decode(
-                source,
-                destination,
-                out bytesConsumed,
-                out bytesWritten,
-                isFinalBlock: true);
+            DecodeStatus status = useDbc
+                ? dbc.Decode(
+                    ref core,
+                    source,
+                    destination,
+                    out bytesConsumed,
+                    out bytesWritten,
+                    isFinalBlock: true)
+                : core.Decode(
+                    source,
+                    destination,
+                    out bytesConsumed,
+                    out bytesWritten,
+                    isFinalBlock: true);
 
             core.Dispose();
 

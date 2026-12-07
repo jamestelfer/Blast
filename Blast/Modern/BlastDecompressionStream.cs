@@ -32,6 +32,8 @@ namespace Blast
         private int _inputCount;
         private bool _inputEndReached;
         private bool _finished;
+        private readonly bool _useDbc;
+        private DbcHeaderReader _dbc;
         private BlastDecoderCore _core;
 
         /// <summary>
@@ -56,6 +58,7 @@ namespace Blast
             }
 
             BlastDecompressOptions effective = BlastDecompressOptions.ValidateOrDefault(options);
+            bool useDbc = effective.InputFormat == BlastInputFormat.DatasusDbc;
 
             byte[] inputBuffer = ArrayPool<byte>.Shared.Rent(InputBufferSize);
             byte[] windowBuffer;
@@ -73,9 +76,11 @@ namespace Blast
             _leaveOpen = leaveOpen;
             _inputBuffer = inputBuffer;
             _windowBuffer = windowBuffer;
+            _useDbc = useDbc;
+            _dbc = useDbc ? DbcHeaderReader.Create() : default;
             _core = BlastDecoderCore.Create(
                 window: _windowBuffer,
-                multiStream: effective.AllowConcatenatedStreams,
+                multiStream: useDbc ? false : effective.AllowConcatenatedStreams,
                 allowMissingEndMarker: effective.AllowMissingEndMarker);
         }
 
@@ -309,12 +314,20 @@ namespace Blast
 
         private DecodeStatus DecodeChunk(byte[] inputBuffer, Span<byte> destination, out int written)
         {
-            DecodeStatus status = _core.Decode(
-                inputBuffer.AsSpan(_inputOffset, _inputCount),
-                destination,
-                out int consumed,
-                out written,
-                _inputEndReached);
+            DecodeStatus status = _useDbc
+                ? _dbc.Decode(
+                    ref _core,
+                    inputBuffer.AsSpan(_inputOffset, _inputCount),
+                    destination,
+                    out int consumed,
+                    out written,
+                    _inputEndReached)
+                : _core.Decode(
+                    inputBuffer.AsSpan(_inputOffset, _inputCount),
+                    destination,
+                    out consumed,
+                    out written,
+                    _inputEndReached);
 
             _inputOffset += consumed;
             _inputCount -= consumed;
@@ -340,7 +353,9 @@ namespace Blast
 
                 case DecodeStatus.InvalidData:
                 default:
-                    error = BlastDecoder.CreateException(_core.ErrorReason);
+                    error = _useDbc
+                        ? _dbc.CreateException(_core.ErrorReason)
+                        : BlastDecoder.CreateException(_core.ErrorReason);
                     return true;
             }
         }

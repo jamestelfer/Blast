@@ -615,6 +615,7 @@ namespace BlastTests
             {
                 Path.Combine(repoRoot, "Blast", "Modern", "BlastCodec.NonThrowing.cs"),
                 Path.Combine(repoRoot, "Blast", "Modern", "BlastDecompressOptions.cs"),
+                Path.Combine(repoRoot, "Blast", "Modern", "DbcHeaderReader.cs"),
             };
 
             string coreDir = Path.Combine(repoRoot, "Blast", "Core");
@@ -909,6 +910,39 @@ namespace BlastTests
             status.ShouldBe(OperationStatus.Done);
             bytesConsumed.ShouldBe(compressedBytes.Length);
             written.ShouldBe(expected.Length);
+
+            // DATASUS .dbc usage example
+            byte[] header = new byte[32];
+            header[0] = 0x03;
+            header[8] = 32;
+            byte[] dbcBytes = header.Concat(new byte[] { 1, 2, 3, 4 }).Concat(compressedBytes).ToArray();
+            byte[] expectedDbf = header.Concat(expected).ToArray();
+
+            var dbcOptions = new BlastDecompressOptions
+            {
+                InputFormat = BlastInputFormat.DatasusDbc
+            };
+
+            using (var dbcStream = new MemoryStream(dbcBytes, writable: false))
+            using (var dbfStream = new MemoryStream())
+            {
+                await new BlastDecoder(dbcStream, dbfStream, dbcOptions).DecompressAsync(cancellationToken);
+                dbfStream.ToArray().ShouldBe(expectedDbf);
+            }
+
+            using (var dbcStream = new MemoryStream(dbcBytes, writable: false))
+            using (var dbfStream = new MemoryStream())
+            {
+                await using (var dbfReader = new BlastDecompressionStream(dbcStream, dbcOptions, leaveOpen: true))
+                {
+                    await dbfReader.CopyToAsync(dbfStream, cancellationToken);
+                }
+
+                dbfStream.ToArray().ShouldBe(expectedDbf);
+            }
+
+            byte[] dbfBytes = BlastCodec.Decompress(dbcBytes, dbcOptions);
+            dbfBytes.ShouldBe(expectedDbf);
         }
 
         private static void VerifySyncCorpus(string caseId, Func<byte[], byte[]> decode)

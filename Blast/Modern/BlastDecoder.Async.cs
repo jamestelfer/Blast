@@ -25,9 +25,13 @@ namespace Blast
             ArgumentNullException.ThrowIfNull(outputStream);
 
             BlastDecompressOptions effective = BlastDecompressOptions.ValidateOrDefault(options);
+
             _inputStream = inputStream;
             _outputStream = outputStream;
-            _allowConcatenatedStreams = effective.AllowConcatenatedStreams;
+            _inputFormat = effective.InputFormat;
+            _allowConcatenatedStreams = effective.InputFormat == BlastInputFormat.DatasusDbc
+                ? false
+                : effective.AllowConcatenatedStreams;
             _allowMissingEndMarker = effective.AllowMissingEndMarker;
         }
 
@@ -43,6 +47,8 @@ namespace Blast
             byte[]? outputBuffer = null;
             byte[]? windowBuffer = null;
             BlastDecoderCore core = default;
+            bool useDbc = _inputFormat == BlastInputFormat.DatasusDbc;
+            DbcHeaderReader dbc = useDbc ? DbcHeaderReader.Create() : default;
 
             try
             {
@@ -72,12 +78,20 @@ namespace Blast
                         }
                     }
 
-                    DecodeStatus status = core.Decode(
-                        inputBuffer.AsSpan(inputOffset, inputCount),
-                        outputBuffer.AsSpan(0, OutputBufferSize),
-                        out int consumed,
-                        out int written,
-                        isFinalBlock);
+                    DecodeStatus status = useDbc
+                        ? dbc.Decode(
+                            ref core,
+                            inputBuffer.AsSpan(inputOffset, inputCount),
+                            outputBuffer.AsSpan(0, OutputBufferSize),
+                            out int consumed,
+                            out int written,
+                            isFinalBlock)
+                        : core.Decode(
+                            inputBuffer.AsSpan(inputOffset, inputCount),
+                            outputBuffer.AsSpan(0, OutputBufferSize),
+                            out consumed,
+                            out written,
+                            isFinalBlock);
 
                     inputOffset += consumed;
                     inputCount -= consumed;
@@ -116,7 +130,9 @@ namespace Blast
                             continue;
 
                         case DecodeStatus.InvalidData:
-                            throw CreateException(core.ErrorReason);
+                            throw useDbc
+                                ? dbc.CreateException(core.ErrorReason)
+                                : CreateException(core.ErrorReason);
                     }
                 }
             }

@@ -25,14 +25,16 @@ namespace Blast
             BlastDecompressOptions? options = null)
         {
             BlastDecompressOptions effective = BlastDecompressOptions.ValidateOrDefault(options);
+            bool useDbc = effective.InputFormat == BlastInputFormat.DatasusDbc;
 
             int initialCapacity = ComputeInitialCapacity(source.Length);
             byte[] buffer = ArrayPool<byte>.Shared.Rent(initialCapacity);
 
             BlastDecoderCore core = BlastDecoderCore.Create(
                 window: null,
-                multiStream: effective.AllowConcatenatedStreams,
+                multiStream: useDbc ? false : effective.AllowConcatenatedStreams,
                 allowMissingEndMarker: effective.AllowMissingEndMarker);
+            DbcHeaderReader dbc = useDbc ? DbcHeaderReader.Create() : default;
 
             try
             {
@@ -41,12 +43,20 @@ namespace Blast
 
                 while (true)
                 {
-                    DecodeStatus status = core.Decode(
-                        source.Slice(inPos),
-                        buffer.AsSpan(totalWritten),
-                        out int consumed,
-                        out int written,
-                        isFinalBlock: true);
+                    DecodeStatus status = useDbc
+                        ? dbc.Decode(
+                            ref core,
+                            source.Slice(inPos),
+                            buffer.AsSpan(totalWritten),
+                            out int consumed,
+                            out int written,
+                            isFinalBlock: true)
+                        : core.Decode(
+                            source.Slice(inPos),
+                            buffer.AsSpan(totalWritten),
+                            out consumed,
+                            out written,
+                            isFinalBlock: true);
 
                     inPos += consumed;
                     totalWritten += written;
@@ -81,7 +91,9 @@ namespace Blast
                         case DecodeStatus.InvalidData:
                         case DecodeStatus.NeedMoreInput:
                         default:
-                            throw BlastDecoder.CreateException(core.ErrorReason);
+                            throw useDbc
+                                ? dbc.CreateException(core.ErrorReason)
+                                : BlastDecoder.CreateException(core.ErrorReason);
                     }
                 }
             }
