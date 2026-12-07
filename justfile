@@ -52,6 +52,73 @@ bench-net8 *args:
 bench-quick-net8 *args:
     just bench-net8 --job short {{args}}
 
+# Compare decompression throughput of this tree with a baseline commit on this machine (net10.0 and netstandard2.0)
+[positional-arguments]
+bench-compare *args: restore
+    #!/usr/bin/env bash
+    # Usage: just bench-compare [baseline-ref] [BenchmarkDotNet arguments...]
+    # The baseline defaults to the merge base with origin/main, for example:
+    #   just bench-compare --job short
+    #   just bench-compare v2.0.0 --job short
+    set -euo pipefail
+    base_ref=""
+    if [[ $# -gt 0 && "$1" != -* ]]; then
+        base_ref="$1"
+        shift
+    fi
+    if [[ -z "${base_ref}" ]]; then
+        base_ref="$(git merge-base HEAD origin/main)"
+    fi
+    base_sha="$(git rev-parse --verify "${base_ref}^{commit}")"
+    head_desc="$(git rev-parse --short HEAD)"
+    if [[ -n "$(git status --porcelain --untracked-files=no)" ]]; then
+        head_desc="${head_desc} with uncommitted changes"
+    fi
+    out_dir="${PWD}/artifacts/bench-compare/$(date +%Y%m%d-%H%M%S)"
+    base_tree="$(mktemp -d)"
+    cleanup() {
+        git worktree remove --force "${base_tree}" > /dev/null 2>&1 || true
+        rm -rf "${base_tree}"
+    }
+    trap cleanup EXIT
+    git worktree add --detach --quiet "${base_tree}" "${base_sha}"
+
+    # Runs DecompressBenchmarks in tree $1 for Blast target framework $2, writing artifacts to $3.
+    run_benchmarks() {
+        local tree="$1" tfm="$2" dest="$3"
+        shift 3
+        (
+            cd "${tree}"
+            if [[ "${tfm}" == "net10.0" ]]; then
+                unset BlastTargetFramework
+            else
+                export BlastTargetFramework="${tfm}"
+            fi
+            dotnet restore BlastBenchmarks/BlastBenchmarks.csproj --locked-mode
+            dotnet run --project BlastBenchmarks --configuration Release --no-restore -- \
+                --filter '*DecompressBenchmarks*' --exporters json --artifacts "${dest}" "$@"
+        )
+    }
+
+    # Alternate baseline and tree runs so drift such as thermal throttling affects both alike.
+    for tfm in net10.0 netstandard2.0; do
+        run_benchmarks "${base_tree}" "${tfm}" "${out_dir}/base-${tfm}" "$@"
+        run_benchmarks "${PWD}" "${tfm}" "${out_dir}/head-${tfm}" "$@"
+    done
+
+    dotnet restore BlastBenchmarks/BlastBenchmarks.csproj --locked-mode > /dev/null
+    {
+        echo "## Decompression: ${head_desc} against baseline $(git rev-parse --short "${base_sha}")"
+        echo
+        for tfm in net10.0 netstandard2.0; do
+            dotnet run --project BlastBenchmarks --configuration Release --no-restore -- \
+                --compare-decompress "${out_dir}/base-${tfm}" "${out_dir}/head-${tfm}" "\`${tfm}\`"
+            echo
+        done
+    } > "${out_dir}/comparison.md"
+    cat "${out_dir}/comparison.md"
+    echo "Comparison and raw reports written to ${out_dir}"
+
 # Pack the NuGet package (optionally overriding the version) and verify its contents
 pack version="": restore
     #!/usr/bin/env bash
