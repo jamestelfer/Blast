@@ -239,8 +239,9 @@ Since v2.0.0, `BlastDecoder.Decompress()` is 2.5×–8.8× faster than v1.0.0 on
 Decompression throughput and allocation benchmarks live in `BlastBenchmarks/` and run via `just`:
 
 ```bash
-just bench        # full baseline configuration
-just bench-quick  # short job for rapid comparisons
+just bench          # full baseline configuration
+just bench-quick    # short job for rapid comparisons
+just bench-compare  # this tree against a baseline commit, on this machine, for both builds
 ```
 
-Both recipes forward optional BenchmarkDotNet arguments (for example `just bench --filter '*datasus*'`). Baseline measurements and methodology are recorded in [docs/benchmarks/baseline.md](docs/benchmarks/baseline.md), resumable core measurements in [docs/benchmarks/issue-25.md](docs/benchmarks/issue-25.md), modern API measurements in [docs/benchmarks/issue-26.md](docs/benchmarks/issue-26.md), encoder ratios and throughput in [docs/benchmarks/encoder.md](docs/benchmarks/encoder.md), and optimised encoder throughput in [docs/benchmarks/encoder-throughput.md](docs/benchmarks/encoder-throughput.md).
+The first two recipes forward optional BenchmarkDotNet arguments (for example `just bench --filter '*datasus*'`). Absolute throughput varies widely between machines, so judge a change with `just bench-compare`. It benchmarks a baseline commit (by default the merge base with `origin/main`, or the first argument, as in `just bench-compare v2.0.0`) and the working tree on the same host for `net10.0` and `netstandard2.0`, and prints per-case speedups; further arguments go to BenchmarkDotNet (for example `just bench-compare --job short`). Baseline measurements and methodology are recorded in [docs/benchmarks/baseline.md](docs/benchmarks/baseline.md), resumable core measurements in [docs/benchmarks/issue-25.md](docs/benchmarks/issue-25.md), modern API measurements in [docs/benchmarks/issue-26.md](docs/benchmarks/issue-26.md), decoder throughput work in [docs/benchmarks/decoder-throughput.md](docs/benchmarks/decoder-throughput.md), encoder ratios and throughput in [docs/benchmarks/encoder.md](docs/benchmarks/encoder.md), and optimised encoder throughput in [docs/benchmarks/encoder-throughput.md](docs/benchmarks/encoder-throughput.md).

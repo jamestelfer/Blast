@@ -268,15 +268,17 @@ Examples:
 - distance 4, length 12: repeats the last four bytes three times;
 - distance 2, length 11, after output `AI`: produces `AIAIAIAIAIA`.
 
-`CopyToOutputFast`, `CopyToOutput` and `CopyFromWindowAndOutput` (`Blast/Core/BlastDecoderCore.cs`) implement copies with `Span.Fill` for distance 1, direct block copies for non-overlapping ranges, and doubling block copies for overlapping ranges (`1 < distance < length`).
+`CopyMatch`, `CopyNearMatch`, `CopyToOutput` and `CopyFromWindowAndOutput` (`Blast/Core/BlastDecoderCore.cs`) implement copies with fixed-width chunks: 16-byte moves for distances of at least 16, 8-byte moves for distances 8 to 15, a repeated 8-byte pattern for distance 1, and, for distances 2 to 7, a byte-by-byte head followed by 8-byte moves from a whole multiple of the distance back. Copies that start in the history window use block copies from the window, then continue from the output span.
 Because each chunk only reads bytes that are already written, the result equals a byte-by-byte forward copy.
+
+The decoder writes in one of two output modes. In exact mode, used for caller-supplied output spans, no byte beyond `bytesWritten` is ever written. Wrappers that own their output buffer (`BlastDecoder.Decompress()`, `DecompressAsync()` and `BlastCodec.Decompress()`) use scratch mode, in which the final chunk of a copy may write up to 32 bytes past its end, though never past the output span; those bytes are overwritten by later output or never exposed.
 
 ### Output buffer and sliding window
 
 `BlastDecoderCore` writes decoded bytes directly into the caller's output `Span<byte>` and maintains a 4,096-byte (`MAX_WIN`) circular history buffer only across chunk boundaries (or when a back-reference reaches before the start of the current output span).
 When `Decode` returns or suspends on `NeedMoreInput`, `OutputFull` or `InvalidData`, the tail `min(written, 4096)` bytes are copied into the circular window.
 
-`BlastDecoder.Decompress()` (`Blast/Blast.cs`) rents a 16 KB input buffer, a 32 KB output buffer and the 4 KB history window from `ArrayPool<byte>.Shared`, returning all three in a `finally` block.
+`BlastDecoder.Decompress()` (`Blast/Blast.cs`) rents a 64 KB input buffer, a 64 KB output buffer and the 4 KB history window from `ArrayPool<byte>.Shared`, returning all three in a `finally` block.
 If a copy of up to 518 bytes exceeds the remaining output span, the core writes what fits, records the remaining count and distance in `DrainPendingCopy`, and returns `DecodeStatus.OutputFull`; the next call resumes the copy before reading any further bits.
 
 ## Huffman code construction
