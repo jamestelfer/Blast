@@ -12,7 +12,7 @@ Releases follow the shared [`chinmina/.github`](https://github.com/chinmina/.git
    - Merging the Release PR creates a **draft** GitHub Release and pushes its `v*` tag using the minted `octo-sts` installation token (so the tag push triggers downstream workflows).
 3. **Build, attest, and publish** run in `.github/workflows/release.yml` on `v*` tag pushes, in the `release` environment:
    - Mints a scoped `contents: write` GitHub token via `octo-sts` (`release-Blast`).
-   - Runs `just test` and `just pack <version>` with `--locked-mode` restore, verifying `lib/netstandard2.0/Blast.dll`, `lib/net10.0/Blast.dll`, `README.md`, and the `.snupkg` symbol package.
+   - Runs `just test` and `just pack <version>` with `--locked-mode` restore, verifying `lib/netstandard2.0/Blast.dll`, `lib/net8.0/Blast.dll`, `lib/net10.0/Blast.dll`, `README.md`, and the `.snupkg` symbol package.
    - Generates `checksums.txt` and records keyless SLSA build provenance attestations (`actions/attest`) for the `.nupkg` and `.snupkg`.
    - Uploads `.nupkg`, `.snupkg`, and `checksums.txt` to the draft GitHub Release (`--clobber`).
    - Authenticates to nuget.org via **NuGet Trusted Publishing (OIDC)** (`NuGet/login`) and pushes the package (plus paired `.snupkg`) with `--skip-duplicate`.

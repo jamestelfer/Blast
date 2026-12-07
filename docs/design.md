@@ -40,7 +40,7 @@ Blast/
     BlastStatus.cs              # Internal status and error-reason enums
     HuffmanTables.cs            # Static lookup tables (length, distance, ASCII literal)
     SlidingWindow.cs            # 4 KB circular window / copy helpers (if separated)
-  Blast.cs                      # Public BlastDecoder (both TFMs); net10.0 async partial
+  Blast.cs                      # Public BlastDecoder (all TFMs); net8.0/net10.0 async partial
   BlastException.cs             # Public exception + message constants (both TFMs)
   Modern/                       # Excluded only when $(TargetFramework) == 'netstandard2.0'
     BlastCodec.cs               # Static in-memory helpers
@@ -52,18 +52,18 @@ Blast/
 ```
 
 Using a conditional `<Compile Remove="Modern\**\*.cs" Condition="'$(TargetFramework)' == 'netstandard2.0'" />` (paired with minimal `#if NET` guards in shared files such as `Blast.cs` and `BlastDecoderCore.cs`) keeps the public surface of `netstandard2.0` strictly isolated.
-`PublicApiTest` runs against both assemblies: the `netstandard2.0` assertion continues to verify that only `BlastDecoder` and `BlastException` are exported with exact legacy signatures, while a `net10.0` test pins the expanded public surface.
+`PublicApiTest` runs against both assemblies: the `netstandard2.0` assertion continues to verify that only `BlastDecoder` and `BlastException` are exported with exact legacy signatures, while the `net8.0` and `net10.0` runs of the same test pin the expanded public surface, so the two modern builds cannot drift apart.
 
 ### Span support and dependencies on `netstandard2.0`
 
 `Blast/Blast.csproj` currently has zero NuGet dependencies, and `just restore` runs in `--locked-mode`.
 To compile the shared span-based core on `netstandard2.0`, `Blast.csproj` adds a conditional `<PackageReference Include="System.Memory" ... />` scoped strictly to `Condition="'$(TargetFramework)' == 'netstandard2.0'"` (along with `<LangVersion>latest</LangVersion>` so modern C# syntax such as `ReadOnlySpan<byte>` static data literals compiles cleanly on both TFMs).
-`System.Memory` provides `Span<T>`, `ReadOnlySpan<T>`, `Memory<T>`, `ArrayPool<T>` (via its transitive `System.Buffers` dependency) and `MemoryMarshal` on `netstandard2.0`, while `net10.0` uses the inbox runtime types with zero package dependencies.
+`System.Memory` provides `Span<T>`, `ReadOnlySpan<T>`, `Memory<T>`, `ArrayPool<T>` (via its transitive `System.Buffers` dependency) and `MemoryMarshal` on `netstandard2.0`, while `net8.0` and `net10.0` use the inbox runtime types with zero package dependencies.
 
 The alternative — avoiding `System.Memory` and writing a `byte[] + offset + count` core for `netstandard2.0` — would split the decoder into two implementations or force wrappers across every hot-path call, undermining the single-core requirement.
-Adding `System.Memory` on `netstandard2.0` is standard across the .NET ecosystem, requires a single deliberate update to `packages.lock.json` in #24, and leaves the `net10.0` dependency graph empty.
+Adding `System.Memory` on `netstandard2.0` is standard across the .NET ecosystem, requires a single deliberate update to `packages.lock.json` in #24, and leaves the `net8.0` and `net10.0` dependency graphs empty.
 
-Any `net10.0`-only intrinsics or BCL helpers (`BinaryPrimitives.ReadUInt64LittleEndian`, `BitOperations`, `MemoryMarshal.GetReference`, `Unsafe.Add`, `Span.Fill`) are either supplied by `System.Memory` or wrapped behind small `#if NET` inline helpers inside `Core/` so the core logic itself stays readable and unified.
+Any intrinsics or BCL helpers available only on the modern targets (`BinaryPrimitives.ReadUInt64LittleEndian`, `BitOperations`, `MemoryMarshal.GetReference`, `Unsafe.Add`, `Span.Fill`) are either supplied by `System.Memory` or wrapped behind small `#if NET` inline helpers inside `Core/` so the core logic itself stays readable and unified.
 
 ## 3. Resumable, span-based decoder core
 
@@ -236,14 +236,14 @@ When `output` is a caller-supplied chunk of e.g. 16–32 KB, decoded bytes can b
 | `BlastDecompressionStream` steady-state `Read` / `ReadAsync` | N/A | **0 B per call** after stream construction |
 | `BlastDecoder.DecompressAsync` steady-state loop | N/A | **0 B per chunk** (single async method using `ValueTask` stream I/O + pooled buffers) |
 
-Low-allocation async patterns on `net10.0`:
+Low-allocation async patterns on `net8.0` and `net10.0`:
 
 - Use `Stream.ReadAsync(Memory<byte>, CancellationToken)` and `Stream.WriteAsync(ReadOnlyMemory<byte>, CancellationToken)` which return `ValueTask<int>` and `ValueTask` — completing synchronously with zero `Task` allocation when backed by `MemoryStream` or buffered I/O.
 - `BlastDecompressionStream.ReadAsync(Memory<byte>, CancellationToken)` returns `ValueTask<int>` directly. When buffered input already holds enough data to fill `buffer`, it decodes synchronously and returns `new ValueTask<int>(written)` without invoking an `async` state machine at all. Only when an underlying `ReadAsync` actually suspends does an `async ValueTask<int>` helper run.
 - `BlastDecompressionStream.ReadAsync(byte[], int, int, CancellationToken)` delegates to the `Memory<byte>` path via `AsTask()`, matching `System.IO.Compression.DeflateStream`.
 - Buffers rented from `ArrayPool<byte>.Shared` are returned in `Dispose` / `DisposeAsync` (for streams) or `finally` (for `Decompress` / `DecompressAsync`), with `clearArray: false` since decompressed data is plain user payload.
 
-## 5. Modern public API (`net10.0` only)
+## 5. Modern public API (`net8.0` and `net10.0` only)
 
 All types live in the `Blast` namespace and follow `System.IO.Compression` naming and parameter conventions (`leaveOpen`, `CancellationToken`, `TryDecompress`, `OperationStatus`).
 None of these types or members are compiled into `netstandard2.0`.
@@ -394,7 +394,7 @@ Callers that must distinguish invalid data from a short destination (for example
 
 ### Error reporting in the modern API
 
-All throwing decompression APIs on `net10.0` (`BlastDecoder.Decompress`, `BlastDecoder.DecompressAsync`, `BlastDecompressionStream.Read`/`ReadAsync`, and `BlastCodec.Decompress(ReadOnlySpan<byte>)`) throw **`BlastException`** for malformed compressed data, using the same `BlastException` message constants where applicable (plus clear messages for malformed `.dbc` headers).
+All throwing decompression APIs on `net8.0` and `net10.0` (`BlastDecoder.Decompress`, `BlastDecoder.DecompressAsync`, `BlastDecompressionStream.Read`/`ReadAsync`, and `BlastCodec.Decompress(ReadOnlySpan<byte>)`) throw **`BlastException`** for malformed compressed data, using the same `BlastException` message constants where applicable (plus clear messages for malformed `.dbc` headers).
 
 Reasoning:
 
@@ -420,7 +420,7 @@ When `BlastDecompressOptions.InputFormat == BlastInputFormat.DatasusDbc`, an int
 ## 6. Clean-room encoder layout (#28)
 
 The encoder is implemented strictly from `docs/blast-protocol.md` (particularly "Stream header", "Symbol stream", "Encoder guidance" and Appendices A and B) with no reference to external encoder implementations.
-The encoder is `net10.0`-only, keeping the `netstandard2.0` surface frozen to legacy decompression compatibility.
+The encoder is limited to `net8.0` and `net10.0`, keeping the `netstandard2.0` surface frozen to legacy decompression compatibility.
 
 ### Architecture and shared layout
 
@@ -436,7 +436,7 @@ The encoder mirrors the decoder's layered architecture under `Blast/Modern/`:
   - no distance exceeding bytes emitted so far;
   - copy lengths strictly in `2..518`;
   - end-of-stream marker emitted even for empty input (`00 04 01 FF` etc.).
-- **Public surface (`net10.0` only):**
+- **Public surface (`net8.0` and `net10.0` only):**
   - `BlastLiteralMode` (`Binary = 0`, `Ascii = 1`) and `BlastDictionarySize` (`Size1024 = 4`, `Size2048 = 5`, `Size4096 = 6`);
   - `BlastCompressOptions` (`LiteralMode`, `DictionarySize`);
   - `BlastCompressionStream : Stream` (write-only, sync and async `ValueTask` writes, writes end-of-stream marker on `Dispose`/`DisposeAsync`);
@@ -447,29 +447,29 @@ The encoder mirrors the decoder's layered architecture under `Blast/Modern/`:
 
 ## 7. Testing and benchmarking for both builds
 
-### Testing both builds on a `net10.0` host
+### Testing every build
 
-Linux/arm64 hosts (and CI on `ubuntu-latest`) have the .NET 10 SDK installed and no .NET Framework runtime.
+Linux/arm64 hosts (and CI on `ubuntu-latest`) have the .NET 10 SDK and the .NET 8 runtime from `mise.toml`, and no .NET Framework runtime.
 Executing a `netstandard2.0` library does not require .NET Framework: a `net10.0` test process loads and executes the `netstandard2.0` assembly directly via explicit target-framework selection:
 
-- **`BlastTest` (default):** references `Blast.csproj`, resolving its `net10.0` target when running on `net10.0`. Runs the full corpus through `BlastDecoder.Decompress`, `BlastDecoder.DecompressAsync`, `BlastDecompressionStream` (sync and async, with 1-byte, prime-sized and large chunk sizes), `BlastCodec.Decompress` / `TryDecompress` / `OperationStatus`, DATASUS `.dbc` conversion, encoder round-trips, and `net10.0` public API tests.
+- **`BlastTest` (default):** targets `net8.0;net10.0` and references `Blast.csproj`, so each run resolves the matching Blast target and executes on the matching runtime (the .NET 8 runtime is pinned in `mise.toml` beside the .NET 10 SDK). Runs the full corpus through `BlastDecoder.Decompress`, `BlastDecoder.DecompressAsync`, `BlastDecompressionStream` (sync and async, with 1-byte, prime-sized and large chunk sizes), `BlastCodec.Decompress` / `TryDecompress` / `OperationStatus`, DATASUS `.dbc` conversion, encoder round-trips, and the modern public API tests.
 - **`BlastTest.NetStandard20`:** a dedicated test project targeting `net10.0` as the test host and referencing `Blast.csproj` with `SetTargetFramework="TargetFramework=netstandard2.0"`. `Blast.csproj` adds `<InternalsVisibleTo Include="BlastTest.NetStandard20" />` alongside `BlastTest`.
   Using a dedicated project is preferred over conditional MSBuild passes because:
   1. `dotnet test` in the solution runs **both** test projects automatically in one command (`just test` and CI) without extra loops.
-  2. `BlastTest.NetStandard20` compiles against `lib/netstandard2.0/Blast.dll`, so any accidental leak of `net10.0`-only types into `netstandard2.0` fails `PublicApiTest` immediately, and any broken `netstandard2.0` code path fails the full 51-case corpus suite.
+  2. `BlastTest.NetStandard20` compiles against `lib/netstandard2.0/Blast.dll`, so any accidental leak of modern-only types into `netstandard2.0` fails `PublicApiTest` immediately, and any broken `netstandard2.0` code path fails the full 51-case corpus suite.
   3. Shared corpus and legacy compatibility test files are linked directly, avoiding duplicated test code.
 
-A `just pack` recipe (also runnable in CI) runs `dotnet pack` and confirms the `.nupkg` contains both `lib/netstandard2.0/Blast.dll` and `lib/net10.0/Blast.dll`.
+A `just pack` recipe (also runnable in CI) runs `dotnet pack` and confirms the `.nupkg` contains `lib/netstandard2.0/Blast.dll`, `lib/net8.0/Blast.dll` and `lib/net10.0/Blast.dll`.
 
 ### Test coverage matrix
 
 | Area | Coverage |
 |---|---|
-| Corpus (all 51 manifest cases) | Executed through `BlastDecoder.Decompress` on **both** `netstandard2.0` and `net10.0`, and through every `net10.0` API (`DecompressAsync`, `BlastDecompressionStream` sync/async, `BlastCodec.Decompress`, `TryDecompress`, `OperationStatus`). |
+| Corpus (all 51 manifest cases) | Executed through `BlastDecoder.Decompress` on `netstandard2.0`, `net8.0` and `net10.0`, and through every modern API on `net8.0` and `net10.0` (`DecompressAsync`, `BlastDecompressionStream` sync/async, `BlastCodec.Decompress`, `TryDecompress`, `OperationStatus`). |
 | Resumability stress | Unit tests driving `BlastDecoderCore.Decode` directly with 1-byte input slices, 1-byte output slices, and every split point across headers, literals, copies, overlapping copies, multi-stream boundaries and missing-end-marker tails. |
-| DATASUS `.dbc` (#27) | `STAC2401.dbc` decoded via every `net10.0` API with `BlastInputFormat.DatasusDbc`, verifying output equals `STAC2401.dbc[0..6689]` + `STAC2401.dbf-body.bin` byte for byte; malformed/truncated `.dbc` header error cases. |
+| DATASUS `.dbc` (#27) | `STAC2401.dbc` decoded via every modern API on `net8.0` and `net10.0` with `BlastInputFormat.DatasusDbc`, verifying output equals `STAC2401.dbc[0..6689]` + `STAC2401.dbf-body.bin` byte for byte; malformed/truncated `.dbc` header error cases. |
 | Encoder (#28) | Every original in the corpus compressed in all 6 `(mode, dictionarySize)` combinations, round-tripped through `BlastCodec.Decompress` and independently verified with Mark Adler's `blast.c`. |
-| Public API | `PublicApiTest` pins exact exported types and signatures for `netstandard2.0` (only `BlastDecoder` + `BlastException`) and `net10.0`. |
+| Public API | `PublicApiTest` pins exact exported types and signatures for `netstandard2.0` (only `BlastDecoder` + `BlastException`) and for `net8.0` and `net10.0`, which must match. |
 
 ### Benchmarking both builds
 

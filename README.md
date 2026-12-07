@@ -3,7 +3,7 @@
 A C# compressor and decompressor for the PKWare Data Compression Library (DCL) "implode"
 format (often distributed as `implode.dll`). The decompressor is ported from
 [Mark Adler's](https://github.com/madler/) C implementation (`blast.c`, 2003); the format
-was originally reverse-engineered by Ben Rudiak-Gould in 2001. On `net10.0`, Blast also
+was originally reverse-engineered by Ben Rudiak-Gould in 2001. On `net8.0` and `net10.0`, Blast also
 includes a clean-room implode encoder written from [docs/blast-protocol.md](docs/blast-protocol.md),
 a specification derived from PKLib's excellent `implode.c` implementation by Ladislav Zezula (see [LICENSE.md](LICENSE.md)),
 and direct DATASUS `.dbc` decoding.
@@ -47,12 +47,12 @@ The `Blast` package multi-targets `netstandard2.0`, `net8.0` and `net10.0`:
 
 ## API
 
-### Compatible stream-to-stream decoder (`netstandard2.0` and `net10.0`)
+### Compatible stream-to-stream decoder (all targets)
 
 - `BlastDecoder(Stream inputStream, Stream outputStream)` with `Decompress()` (and `MAX_WIN = 4096`)
 - `BlastException`, thrown on malformed data or truncated input, with public message constants for each error condition
 
-### Asynchronous stream-to-stream decoder (`net10.0`)
+### Asynchronous stream-to-stream decoder (`net8.0` and `net10.0`)
 
 ```csharp
 using Blast;
@@ -67,7 +67,7 @@ await new BlastDecoder(sourceStream, destinationStream, options)
     .DecompressAsync(cancellationToken);
 ```
 
-### Readable decompressing stream (`net10.0`)
+### Readable decompressing stream (`net8.0` and `net10.0`)
 
 `BlastDecompressionStream` pulls compressed bytes on demand and supports both synchronous
 and `ValueTask`-based asynchronous reads:
@@ -93,7 +93,7 @@ await using (var decompressor = new BlastDecompressionStream(sourceStream, leave
 }
 ```
 
-### In-memory span helpers (`net10.0`)
+### In-memory span helpers (`net8.0` and `net10.0`)
 
 `BlastCodec` operates directly on spans for compressed data already held in memory:
 
@@ -125,7 +125,7 @@ All throwing APIs (`BlastDecoder`, `BlastDecompressionStream`, and
 `BlastException`. `BlastCodec.TryDecompress` and the `OperationStatus`-returning
 `BlastCodec.Decompress` overload never throw.
 
-### DATASUS `.dbc` files (`net10.0`)
+### DATASUS `.dbc` files (`net8.0` and `net10.0`)
 
 DATASUS `.dbc` files wrap a single PKWare DCL implode stream with a standard DBF header
 (`H` bytes, where `H` is stored as a little-endian unsigned 16-bit integer at bytes 8–9)
@@ -172,7 +172,7 @@ When `InputFormat` is `BlastInputFormat.DatasusDbc`:
   `bytesWritten = 0` from `BlastCodec.TryDecompress`, and returns
   `OperationStatus.InvalidData` with zero counts from the `OperationStatus` overload.
 
-### Clean-room implode encoder (`net10.0`)
+### Clean-room implode encoder (`net8.0` and `net10.0`)
 
 `BlastCodec` and `BlastCompressionStream` compress data into PKWare DCL implode streams
 using either binary or ASCII literal coding and a 1,024-, 2,048- or 4,096-byte dictionary:

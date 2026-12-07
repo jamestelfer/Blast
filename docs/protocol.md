@@ -23,7 +23,7 @@ Where it differs from Mark Adler's `blast.c` reference (`Blast/reference-code/bl
 12. [Huffman decoding procedure](#huffman-decoding-procedure)
 13. [Decoder algorithm](#decoder-algorithm)
 14. [Errors](#errors)
-15. [DATASUS `.dbc` framing (`net10.0`)](#datasus-dbc-framing-net100)
+15. [DATASUS `.dbc` framing (`net8.0` and `net10.0`)](#datasus-dbc-framing-net80-and-net100)
 16. [Implementation behaviour](#implementation-behaviour)
 17. [Worked example](#worked-example)
 18. [Appendix A: literal code table](#appendix-a-literal-code-table)
@@ -420,9 +420,9 @@ Write failures on the destination stream propagate as the stream's own exception
 When `Decode` returns `DecodeStatus.InvalidData`, `bytesWritten` includes every complete symbol decoded prior to the error, and `BlastDecoder.Decompress()` writes those bytes to the destination stream before throwing `BlastException`.
 The destination therefore holds every byte decoded before the error.
 
-## DATASUS `.dbc` framing (`net10.0`)
+## DATASUS `.dbc` framing (`net8.0` and `net10.0`)
 
-In the `net10.0` build, setting `BlastDecompressOptions.InputFormat = BlastInputFormat.DatasusDbc` enables direct conversion of DATASUS `.dbc` containers to complete `.dbf` output through `BlastDecoder` (sync and async), `BlastDecompressionStream` (sync and async), and `BlastCodec` (`Decompress`, `TryDecompress`, and the `OperationStatus` overload).
+In the `net8.0` and `net10.0` builds, setting `BlastDecompressOptions.InputFormat = BlastInputFormat.DatasusDbc` enables direct conversion of DATASUS `.dbc` containers to complete `.dbf` output through `BlastDecoder` (sync and async), `BlastDecompressionStream` (sync and async), and `BlastCodec` (`Decompress`, `TryDecompress`, and the `OperationStatus` overload).
 
 ```
 dbc := dbf-header[0..H) crc[0..4) stream [ trailing-bytes ]
