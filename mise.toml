@@ -1,3 +1,3 @@
 [tools]
-dotnet = "10"
+dotnet = ["10", { version = "8.0.34", runtime = "dotnet" }]
 just = "1.59"

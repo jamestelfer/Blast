@@ -59,12 +59,13 @@ public class DecompressBenchmarks
     private static void VerifyLoadedBlastTargetFramework()
     {
         string? requestedTfm = Environment.GetEnvironmentVariable("BlastTargetFramework");
-        string expectedFrameworkName = string.IsNullOrEmpty(requestedTfm) ||
-            string.Equals(requestedTfm, "net10.0", StringComparison.OrdinalIgnoreCase)
-            ? ".NETCoreApp,Version=v10.0"
-            : string.Equals(requestedTfm, "netstandard2.0", StringComparison.OrdinalIgnoreCase)
-                ? ".NETStandard,Version=v2.0"
-                : throw new InvalidOperationException($"Unsupported BlastTargetFramework '{requestedTfm}'.");
+        string expectedFrameworkName = (string.IsNullOrEmpty(requestedTfm) ? "net10.0" : requestedTfm.ToLowerInvariant()) switch
+        {
+            "net10.0" => ".NETCoreApp,Version=v10.0",
+            "net8.0" => ".NETCoreApp,Version=v8.0",
+            "netstandard2.0" => ".NETStandard,Version=v2.0",
+            _ => throw new InvalidOperationException($"Unsupported BlastTargetFramework '{requestedTfm}'."),
+        };
 
         string? actualFrameworkName = typeof(BlastDecoder).Assembly
             .GetCustomAttribute<TargetFrameworkAttribute>()?.FrameworkName;
