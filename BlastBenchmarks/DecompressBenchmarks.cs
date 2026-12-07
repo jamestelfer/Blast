@@ -1,6 +1,8 @@
 // Copyright (c) 2012 James Telfer, released under the Apache 2.0 license:
 // see http://www.apache.org/licenses/LICENSE-2.0.html.
 
+using System.Reflection;
+using System.Runtime.Versioning;
 using BenchmarkDotNet.Attributes;
 using Blast;
 
@@ -48,9 +50,30 @@ public class DecompressBenchmarks
     [GlobalSetup]
     public void Setup()
     {
+        VerifyLoadedBlastTargetFramework();
         var corpusCase = CorpusLoader.LoadCase(CaseId);
         _compressed = corpusCase.CompressedBytes;
         _outputBuffer = new byte[corpusCase.DecompressedBytes];
+    }
+
+    private static void VerifyLoadedBlastTargetFramework()
+    {
+        string? requestedTfm = Environment.GetEnvironmentVariable("BlastTargetFramework");
+        string expectedFrameworkName = string.IsNullOrEmpty(requestedTfm) ||
+            string.Equals(requestedTfm, "net10.0", StringComparison.OrdinalIgnoreCase)
+            ? ".NETCoreApp,Version=v10.0"
+            : string.Equals(requestedTfm, "netstandard2.0", StringComparison.OrdinalIgnoreCase)
+                ? ".NETStandard,Version=v2.0"
+                : throw new InvalidOperationException($"Unsupported BlastTargetFramework '{requestedTfm}'.");
+
+        string? actualFrameworkName = typeof(BlastDecoder).Assembly
+            .GetCustomAttribute<TargetFrameworkAttribute>()?.FrameworkName;
+
+        if (!string.Equals(actualFrameworkName, expectedFrameworkName, StringComparison.Ordinal))
+        {
+            throw new InvalidOperationException(
+                $"Expected Blast assembly target framework '{expectedFrameworkName}', but loaded '{actualFrameworkName ?? "unknown"}'.");
+        }
     }
 
     /// <summary>

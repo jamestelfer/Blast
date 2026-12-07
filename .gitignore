@@ -3,6 +3,8 @@
 *.csproj.user
 TestResults/
 BenchmarkDotNet.Artifacts/
+artifacts/
+*.nupkg
 bin/
 obj/
 */test-files/.output/

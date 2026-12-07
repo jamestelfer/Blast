@@ -310,6 +310,12 @@ namespace BlastTests
                     return candidate;
                 }
 
+                var siblingCandidate = Path.Combine(dir.FullName, "BlastTest", "test-data");
+                if (File.Exists(Path.Combine(siblingCandidate, "manifest.json")))
+                {
+                    return siblingCandidate;
+                }
+
                 dir = dir.Parent;
             }
 
@@ -317,6 +323,12 @@ namespace BlastTests
             if (File.Exists(Path.Combine(cwdCandidate, "manifest.json")))
             {
                 return cwdCandidate;
+            }
+
+            var cwdSiblingCandidate = Path.Combine(Environment.CurrentDirectory, "BlastTest", "test-data");
+            if (File.Exists(Path.Combine(cwdSiblingCandidate, "manifest.json")))
+            {
+                return cwdSiblingCandidate;
             }
 
             throw new DirectoryNotFoundException(
