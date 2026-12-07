@@ -15,7 +15,7 @@ namespace Blast
             _inputStream = inputStream;
         }
 
-        public byte ConsumeByte()
+        internal bool TryConsumeByte(out byte value)
         {
             if (_inputBufferRemaining == 0)
             {
@@ -23,12 +23,23 @@ namespace Blast
 
                 if (_inputBufferRemaining == 0)
                 {
-                    throw new BlastException(BlastException.OutOfInputMessage);
+                    value = 0;
+                    return false;
                 }
             }
 
-            byte b = _inputBuffer[_inputBufferPos++];
+            value = _inputBuffer[_inputBufferPos++];
             _inputBufferRemaining--;
+
+            return true;
+        }
+
+        public byte ConsumeByte()
+        {
+            if (!TryConsumeByte(out byte b))
+            {
+                throw new BlastException(BlastException.OutOfInputMessage);
+            }
 
             return b;
         }
