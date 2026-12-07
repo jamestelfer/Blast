@@ -100,7 +100,7 @@ bench-compare *args: restore
         )
     }
 
-    # Alternate baseline and tree runs so drift such as thermal throttling affects both alike.
+    # Pair each framework's runs back to back to limit drift between them; the baseline always runs first.
     for tfm in net10.0 netstandard2.0; do
         run_benchmarks "${base_tree}" "${tfm}" "${out_dir}/base-${tfm}" "$@"
         run_benchmarks "${PWD}" "${tfm}" "${out_dir}/head-${tfm}" "$@"

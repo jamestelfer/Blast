@@ -17,9 +17,9 @@ just bench-compare --job short # quicker, noisier
 just bench-compare 566f0d9     # explicit baseline commit (release 2.0.0)
 ```
 
-The recipe checks out the baseline in a temporary worktree, alternates baseline and working
-tree runs for each target framework so that drift such as thermal throttling affects both, and
-writes `comparison.md` plus the raw BenchmarkDotNet reports under `artifacts/bench-compare/`.
+The recipe checks out the baseline in a temporary worktree, runs the baseline and then the
+working tree back to back for each target framework, which limits but does not cancel drift such
+as thermal throttling, and writes `comparison.md` plus the raw BenchmarkDotNet reports under `artifacts/bench-compare/`.
 The comparison reads BenchmarkDotNet's JSON reports, which do not depend on the host's locale.
 A full run took 14 minutes on the Raspberry Pi 5.
 

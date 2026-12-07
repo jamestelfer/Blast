@@ -24,11 +24,29 @@ internal static class BenchmarkComparison
     /// </summary>
     public static int Run(string baseDir, string headDir, string label)
     {
-        Dictionary<string, Result> baseline = Load(baseDir, out _);
-        Dictionary<string, Result> head = Load(headDir, out JsonElement? environment);
+        Dictionary<string, Result> baseline;
+        Dictionary<string, Result> head;
+        JsonElement? environment;
+        try
+        {
+            baseline = Load(baseDir, out _);
+            head = Load(headDir, out environment);
+        }
+        catch (InvalidDataException ex)
+        {
+            Console.Error.WriteLine(ex.Message);
+            return 1;
+        }
+
         if (baseline.Count == 0 || head.Count == 0)
         {
             Console.Error.WriteLine($"No DecompressBenchmarks results found in '{baseDir}' or '{headDir}'.");
+            return 1;
+        }
+
+        if (!baseline.Keys.Intersect(head.Keys).Any())
+        {
+            Console.Error.WriteLine($"No case was measured in both '{baseDir}' and '{headDir}'.");
             return 1;
         }
 
@@ -126,7 +144,15 @@ internal static class BenchmarkComparison
                 long allocated = benchmark.TryGetProperty("Memory", out JsonElement memory)
                     ? memory.GetProperty("BytesAllocatedPerOperation").GetInt64()
                     : 0;
-                results[parameters.Substring(Prefix.Length)] = new Result(mean, allocated);
+                string caseId = parameters.Substring(Prefix.Length);
+                if (results.ContainsKey(caseId))
+                {
+                    // BenchmarkDotNet omits the job from Parameters, so several jobs would collide here.
+                    throw new InvalidDataException(
+                        $"Case '{caseId}' appears more than once in '{artifactsDir}'; compare one job at a time.");
+                }
+
+                results[caseId] = new Result(mean, allocated);
             }
         }
 
