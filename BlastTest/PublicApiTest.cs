@@ -1,0 +1,207 @@
+// Copyright (c) 2012 James Telfer, released under the Apache 2.0 license:
+// see http://www.apache.org/licenses/LICENSE-2.0.html.
+
+using System;
+using System.Collections.Generic;
+using System.Globalization;
+using System.IO;
+using System.Linq;
+using System.Reflection;
+using System.Text;
+using Blast;
+using Shouldly;
+using Xunit;
+
+namespace BlastTests
+{
+    public class PublicApiTest
+    {
+        private const BindingFlags DeclaredMembers =
+            BindingFlags.Public | BindingFlags.NonPublic |
+            BindingFlags.Instance | BindingFlags.Static |
+            BindingFlags.DeclaredOnly;
+
+        [Fact]
+        public void exported_types_are_limited_to_blast_decoder_and_blast_exception()
+        {
+            var assembly = typeof(BlastDecoder).Assembly;
+            assembly.GetName().Name.ShouldBe("Blast");
+
+            string[] exportedTypeNames = assembly
+                .GetExportedTypes()
+                .Select(t => t.FullName)
+                .OrderBy(n => n, StringComparer.Ordinal)
+                .ToArray();
+
+            exportedTypeNames.ShouldBe(new[]
+            {
+                "Blast.BlastDecoder",
+                "Blast.BlastException"
+            });
+        }
+
+        [Fact]
+        public void blast_decoder_public_surface_is_compatible()
+        {
+            AssertPublicSurface(
+                typeof(BlastDecoder),
+                expectedBaseType: typeof(object),
+                expectedMembers: new[]
+                {
+                    "const public System.Int32 MAX_WIN = 4096",
+                    "ctor public .ctor(System.IO.Stream inputStream, System.IO.Stream outputStream)",
+                    "method public System.Void Decompress()"
+                });
+        }
+
+        [Fact]
+        public void blast_exception_public_surface_is_compatible()
+        {
+            AssertPublicSurface(
+                typeof(BlastException),
+                expectedBaseType: typeof(Exception),
+                expectedMembers: new[]
+                {
+                    "const public System.String DictionarySizeMessage = \"Dictionary size not in 4..6\"",
+                    "const public System.String DistanceMessage = \"Distance is too far back\"",
+                    "const public System.String LiteralFlagMessage = \"Literal flag not zero or one\"",
+                    "const public System.String OutOfInputMessage = \"Ran out of input before completing decompression\"",
+                    "const public System.String OutputMessage = \"Output error before completing decompression\"",
+                    "ctor public .ctor()",
+                    "ctor public .ctor(System.String message)",
+                    "ctor public .ctor(System.String message, System.Exception inner)"
+                });
+        }
+
+        [Fact]
+        public void internal_types_remain_accessible_to_tests()
+        {
+            var inputBuffer = new InputBuffer(new MemoryStream(new byte[] { 0x41 }));
+            var bitStream = new BitStream(inputBuffer);
+
+            inputBuffer.IsInputRemaining().ShouldBeTrue();
+            bitStream.GetBits(8).ShouldBe(0x41);
+            HuffmanTable.MAX_BITS.ShouldBe(13);
+
+            typeof(InputBuffer).IsNotPublic.ShouldBeTrue();
+            typeof(BitStream).IsNotPublic.ShouldBeTrue();
+            typeof(HuffmanTable).IsNotPublic.ShouldBeTrue();
+        }
+
+        [Fact]
+        public void legacy_consumer_usage_compiles_and_runs_unchanged()
+        {
+            // Successful decompression using the compatible constructor and Decompress() method
+            byte[] validInput = { 0x00, 0x04, 0x82, 0x24, 0x25, 0x8f, 0x80, 0x7f };
+            using (var inputStream = new MemoryStream(validInput, writable: false))
+            using (var outputStream = new MemoryStream())
+            {
+                new BlastDecoder(inputStream, outputStream).Decompress();
+                outputStream.ToArray().ShouldBe(Encoding.ASCII.GetBytes("AIAIAIAIAIAIA"));
+            }
+
+            // Error handling catching BlastException and comparing against public message constants
+            byte[] invalidHeader = { 0x02, 0x04 };
+            using (var inputStream = new MemoryStream(invalidHeader, writable: false))
+            using (var outputStream = new MemoryStream())
+            {
+                var ex = Should.Throw<BlastException>(() => new BlastDecoder(inputStream, outputStream).Decompress());
+                ex.Message.ShouldBe(BlastException.LiteralFlagMessage);
+            }
+
+            // BlastException constructors and BlastDecoder.MAX_WIN compile-time constant
+            var inner = new IOException("inner");
+            new BlastException().ShouldBeOfType<BlastException>();
+            new BlastException("msg").Message.ShouldBe("msg");
+            var wrapped = new BlastException("msg", inner);
+            wrapped.Message.ShouldBe("msg");
+            wrapped.InnerException.ShouldBeSameAs(inner);
+            BlastDecoder.MAX_WIN.ShouldBe(4096);
+        }
+
+        private static void AssertPublicSurface(Type type, Type expectedBaseType, string[] expectedMembers)
+        {
+            type.Namespace.ShouldBe("Blast");
+            type.IsPublic.ShouldBeTrue();
+            type.IsClass.ShouldBeTrue();
+            type.IsSealed.ShouldBeFalse();
+            type.IsAbstract.ShouldBeFalse();
+            type.BaseType.ShouldBe(expectedBaseType);
+            type.GetInterfaces().Except(expectedBaseType.GetInterfaces()).ShouldBeEmpty();
+            type.GetNestedTypes(BindingFlags.Public | BindingFlags.NonPublic)
+                .Where(t => t.IsNestedPublic || t.IsNestedFamily || t.IsNestedFamORAssem)
+                .ShouldBeEmpty();
+
+            GetPublicAndProtectedMemberSignatures(type).ShouldBe(expectedMembers);
+        }
+
+        private static string[] GetPublicAndProtectedMemberSignatures(Type type)
+        {
+            var signatures = new List<string>();
+
+            foreach (var field in type.GetFields(DeclaredMembers))
+            {
+                if (!IsPublicOrProtected(field))
+                {
+                    continue;
+                }
+
+                string visibility = FormatVisibility(field.IsPublic, field.IsFamily, field.IsFamilyOrAssembly);
+                if (field.IsLiteral)
+                {
+                    object value = field.GetRawConstantValue();
+                    string formattedValue = value is string s
+                        ? $"\"{s}\""
+                        : Convert.ToString(value, CultureInfo.InvariantCulture);
+                    signatures.Add($"const {visibility} {field.FieldType.FullName} {field.Name} = {formattedValue}");
+                }
+                else
+                {
+                    string modifier = field.IsStatic ? "static " : string.Empty;
+                    string ro = field.IsInitOnly ? "readonly " : string.Empty;
+                    signatures.Add($"field {visibility} {modifier}{ro}{field.FieldType.FullName} {field.Name}");
+                }
+            }
+
+            foreach (var ctor in type.GetConstructors(DeclaredMembers))
+            {
+                if (!IsPublicOrProtected(ctor))
+                {
+                    continue;
+                }
+
+                string visibility = FormatVisibility(ctor.IsPublic, ctor.IsFamily, ctor.IsFamilyOrAssembly);
+                signatures.Add($"ctor {visibility} .ctor({FormatParameters(ctor.GetParameters())})");
+            }
+
+            foreach (var method in type.GetMethods(DeclaredMembers))
+            {
+                if (!IsPublicOrProtected(method))
+                {
+                    continue;
+                }
+
+                string visibility = FormatVisibility(method.IsPublic, method.IsFamily, method.IsFamilyOrAssembly);
+                string modifier = method.IsStatic ? "static " : string.Empty;
+                signatures.Add($"method {visibility} {modifier}{method.ReturnType.FullName} {method.Name}({FormatParameters(method.GetParameters())})");
+            }
+
+            return signatures.OrderBy(s => s, StringComparer.Ordinal).ToArray();
+        }
+
+        private static bool IsPublicOrProtected(FieldInfo field) =>
+            field.IsPublic || field.IsFamily || field.IsFamilyOrAssembly;
+
+        private static bool IsPublicOrProtected(MethodBase method) =>
+            method.IsPublic || method.IsFamily || method.IsFamilyOrAssembly;
+
+        private static string FormatVisibility(bool isPublic, bool isFamily, bool isFamilyOrAssembly) =>
+            isPublic ? "public" :
+            isFamilyOrAssembly ? "protected internal" :
+            isFamily ? "protected" :
+            throw new InvalidOperationException("Unexpected member visibility.");
+
+        private static string FormatParameters(ParameterInfo[] parameters) =>
+            string.Join(", ", parameters.Select(p => $"{p.ParameterType.FullName} {p.Name}"));
+    }
+}

@@ -2,7 +2,7 @@ using System.IO;
 
 namespace Blast
 {
-    public class InputBuffer
+    internal class InputBuffer
     {
         private readonly Stream _inputStream;
         private readonly byte[] _inputBuffer = new byte[16384];

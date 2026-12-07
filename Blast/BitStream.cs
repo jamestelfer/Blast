@@ -1,6 +1,6 @@
 namespace Blast
 {
-    public class BitStream
+    internal class BitStream
     {
         private readonly InputBuffer _inputBuffer;
 
