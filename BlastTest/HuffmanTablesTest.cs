@@ -33,10 +33,12 @@ namespace BlastTests
         public void length_table_matches_reference_decoding_for_every_index()
         {
             var code = new ReferenceCode(LengthCompact, 16);
-            for (int idx = 0; idx <= HuffmanTables.LengthTableMask; idx++)
+            HuffmanTables.LengthTable.Length.ShouldBe(HuffmanTables.LengthTokenMask + 1);
+            for (int token = 0; token <= HuffmanTables.LengthTokenMask; token++)
             {
+                int idx = token >> 1;
                 (int sym, int codeLen) = code.Decode(idx);
-                uint entry = HuffmanTables.LengthTable[idx];
+                uint entry = HuffmanTables.LengthTable[token];
 
                 ((int)(entry & 0x3F)).ShouldBe(codeLen + 1, $"index {idx}: code length");
                 ((entry & HuffmanTables.LengthLen2Flag) != 0).ShouldBe(LengthBase[sym] == 2, $"index {idx}: length-2 flag");
@@ -79,10 +81,12 @@ namespace BlastTests
         public void literal_table_matches_reference_decoding_for_every_index()
         {
             var code = new ReferenceCode(LiteralCompact, 256);
-            for (int idx = 0; idx <= HuffmanTables.LiteralDirectMask; idx++)
+            HuffmanTables.LiteralDirectTable.Length.ShouldBe(HuffmanTables.LiteralTokenMask + 1);
+            for (int token = 0; token <= HuffmanTables.LiteralTokenMask; token++)
             {
+                int idx = token >> 1;
                 (int sym, int codeLen) = code.Decode(idx);
-                ushort entry = HuffmanTables.LiteralDirectTable[idx];
+                ushort entry = HuffmanTables.LiteralDirectTable[token];
 
                 (entry & 0xFF).ShouldBe(codeLen + 1, $"index {idx}: flag + code length");
                 (entry >> 8).ShouldBe(sym, $"index {idx}: symbol");

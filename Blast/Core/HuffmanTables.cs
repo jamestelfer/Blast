@@ -21,6 +21,12 @@ namespace Blast.Core
         public const int LiteralDirectBits = 13;
         public const int LiteralDirectMask = (1 << LiteralDirectBits) - 1;
 
+        // The length and literal tables are indexed by the token bits including the leading flag
+        // (bit 0), which saves a shift on the decode critical path. Entry i holds the decoding of
+        // code bits i >> 1, so both values of the flag bit map to the same entry.
+        public const int LengthTokenMask = (LengthTableMask << 1) | 1;
+        public const int LiteralTokenMask = (LiteralDirectMask << 1) | 1;
+
         // Compact run-length code lengths from the Blast specification:
         // high nibble + 1 = repeat count, low nibble = bit length.
         private static readonly byte[] LiteralBitLengths =
@@ -50,8 +56,8 @@ namespace Blast.Core
         public const int DistanceTableStride = 2 << DistanceTableBits;
 
         /// <summary>
-        /// Packed 7-bit length lookup table (128 entries), indexed by the seven bits that follow the
-        /// copy flag. Every shift amount counts from the copy flag (bit 0 of the token), so the
+        /// Packed length lookup table (256 entries), indexed by the copy flag and the seven bits that
+        /// follow it (<see cref="LengthTokenMask"/>). Every shift amount counts from the copy flag (bit 0 of the token), so the
         /// decoder applies them to the bit buffer directly:
         /// <list type="bullet">
         /// <item>bits 0..5: Huffman code length + 1 (the shift that exposes the extra bits);</item>
@@ -89,8 +95,8 @@ namespace Blast.Core
         public const int DistanceBaseShift = 18;
 
         /// <summary>
-        /// Direct 13-bit ASCII literal lookup table (8,192 entries, 16 KB) for single-lookup decoding,
-        /// indexed by the 13 bits that follow the literal flag.
+        /// Direct ASCII literal lookup table (16,384 entries, 32 KB) for single-lookup decoding,
+        /// indexed by the literal flag and the 13 bits that follow it (<see cref="LiteralTokenMask"/>).
         /// Bits 0..7 = flag + code bit length (5..14), bits 8..15 = symbol.
         /// </summary>
         public static readonly ushort[] LiteralDirectTable;
@@ -194,7 +200,18 @@ namespace Blast.Core
                 }
             }
 
-            return table;
+            return WithFlagBit(table);
+        }
+
+        private static T[] WithFlagBit<T>(T[] byCode)
+        {
+            T[] byToken = new T[byCode.Length * 2];
+            for (int i = 0; i < byToken.Length; i++)
+            {
+                byToken[i] = byCode[i >> 1];
+            }
+
+            return byToken;
         }
 
         private static uint[] BuildDistanceTables()
@@ -253,7 +270,7 @@ namespace Blast.Core
                 }
             }
 
-            return direct;
+            return WithFlagBit(direct);
         }
     }
 }

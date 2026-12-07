@@ -284,7 +284,7 @@ namespace BlastTests
 
                 // Decode using HuffmanTables.LengthTable.
                 uint afterFlag = wireBits >> 1;
-                uint entry = HuffmanTables.LengthTable[afterFlag & HuffmanTables.LengthTableMask];
+                uint entry = HuffmanTables.LengthTable[(afterFlag & HuffmanTables.LengthTableMask) << 1];
                 int codeLen = (int)(entry & 0x3Fu) - 1;
                 int tokenBits = (int)((entry >> HuffmanTables.LengthTotalShift) & 0x3Fu);
                 uint extraMask = (entry >> HuffmanTables.LengthMaskShift) & 0xFFu;
@@ -830,7 +830,7 @@ namespace BlastTests
                     if (ascii)
                     {
                         uint peek = reader.PeekBits(13);
-                        ushort entry = HuffmanTables.LiteralDirectTable[peek & HuffmanTables.LiteralDirectMask];
+                        ushort entry = HuffmanTables.LiteralDirectTable[(peek & HuffmanTables.LiteralDirectMask) << 1];
                         int codeLen = (entry & 0xFF) - 1;
                         reader.ConsumeBits(codeLen);
                     }
@@ -845,7 +845,7 @@ namespace BlastTests
                 else
                 {
                     uint lenPeek = reader.PeekBits(7);
-                    uint lenEntry = HuffmanTables.LengthTable[lenPeek & HuffmanTables.LengthTableMask];
+                    uint lenEntry = HuffmanTables.LengthTable[(lenPeek & HuffmanTables.LengthTableMask) << 1];
                     int codeLen = (int)(lenEntry & 0x3Fu) - 1;
                     int extraBits = (int)((lenEntry >> HuffmanTables.LengthTotalShift) & 0x3Fu) - 1 - codeLen;
                     int baseLen = (int)(lenEntry >> HuffmanTables.LengthBaseShift);
