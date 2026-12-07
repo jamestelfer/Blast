@@ -2,6 +2,7 @@
 *.suo
 *.csproj.user
 TestResults/
+BenchmarkDotNet.Artifacts/
 bin/
 obj/
 */test-files/.output/

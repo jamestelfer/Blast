@@ -1,0 +1,77 @@
+// Copyright (c) 2012 James Telfer, released under the Apache 2.0 license:
+// see http://www.apache.org/licenses/LICENSE-2.0.html.
+
+using BenchmarkDotNet.Configs;
+using BenchmarkDotNet.Jobs;
+using BenchmarkDotNet.Reports;
+using BenchmarkDotNet.Running;
+
+namespace BlastBenchmarks;
+
+public static class Program
+{
+    public static void Main(string[] args)
+    {
+        bool hasJobArg = HasOption(args, "-j", "--job");
+        bool hasFilterOrListOrHelp = HasOption(
+            args,
+            "-f",
+            "--filter",
+            "--list",
+            "--info",
+            "--help",
+            "--version",
+            "--allCategories",
+            "--anyCategories",
+            "--attribute");
+
+        var effectiveArgs = hasFilterOrListOrHelp
+            ? args
+            : ["--filter", "*", .. args];
+
+        var config = CreateConfig(includeDefaultJob: !hasJobArg);
+        BenchmarkSwitcher.FromAssembly(typeof(Program).Assembly).Run(effectiveArgs, config);
+    }
+
+    private static bool HasOption(string[] args, params string[] names)
+    {
+        foreach (string arg in args)
+        {
+            foreach (string name in names)
+            {
+                if (string.Equals(arg, name, StringComparison.OrdinalIgnoreCase) ||
+                    arg.StartsWith(name + "=", StringComparison.OrdinalIgnoreCase))
+                {
+                    return true;
+                }
+            }
+        }
+
+        return false;
+    }
+
+    private static IConfig CreateConfig(bool includeDefaultJob)
+    {
+        // DefaultConfig.Instance already includes MarkdownExporter.GitHub and CsvExporter.Default.
+        var config = DefaultConfig.Instance
+            .WithSummaryStyle(SummaryStyle.Default.WithMaxParameterColumnWidth(40))
+            .AddColumn(new OutputSizeColumn())
+            .AddColumn(new ThroughputColumn());
+
+        if (includeDefaultJob)
+        {
+            // Configure a default job that produces statistically stable measurements
+            // while keeping a full corpus run well within 15 minutes on a 4-core arm64 host.
+            // Omitted when callers pass --job (for example --job short in bench-quick).
+            var defaultJob = Job.Default
+                .WithId("Baseline")
+                .WithWarmupCount(3)
+                .WithMinIterationCount(8)
+                .WithMaxIterationCount(15);
+
+            config = config.AddJob(defaultJob);
+        }
+
+        return config;
+    }
+}

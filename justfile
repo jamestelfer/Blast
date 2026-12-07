@@ -26,7 +26,15 @@ format:
 format-check:
     dotnet format --verify-no-changes
 
+# Run decompression benchmarks (optional BenchmarkDotNet arguments, e.g. --filter '*datasus*')
+bench *args: restore
+    dotnet run --project BlastBenchmarks --configuration Release --no-restore -- {{args}}
+
+# Run a quick benchmark pass with a short job for rapid comparisons
+bench-quick *args: restore
+    dotnet run --project BlastBenchmarks --configuration Release --no-restore -- --job short {{args}}
+
 # Remove build output
 clean:
     dotnet clean
-    rm -rf Blast/bin Blast/obj BlastTest/bin BlastTest/obj
+    rm -rf Blast/bin Blast/obj BlastTest/bin BlastTest/obj BlastBenchmarks/bin BlastBenchmarks/obj BenchmarkDotNet.Artifacts
