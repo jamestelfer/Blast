@@ -8,7 +8,10 @@
   "pull-request-footer": "Generated from Conventional Commits since the previous release.",
   "packages": {
     ".": {
-      "initial-version": "1.0.0"
+      "initial-version": "1.0.0",
+      "extra-files": [
+        "README.md"
+      ]
     }
   }
 }

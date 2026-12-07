@@ -7,11 +7,13 @@ by Ben Rudiak-Gould in 2001.
 
 ## Quickstart
 
-Install the v1 package from NuGet:
+Install the package from NuGet:
 
+<!-- x-release-please-start-version -->
 ```bash
 dotnet add package Blast --version 1.0.0
 ```
+<!-- x-release-please-end -->
 
 Decompress from an input `Stream` to an output `Stream`:
 
@@ -27,16 +29,16 @@ new BlastDecoder(input, output).Decompress();
 
 ## .NET version support
 
-The `Blast` package multi-targets `netstandard2.0` and `net10.0` with no external dependencies:
+The `Blast` package multi-targets `netstandard2.0` and `net10.0`:
 
-- **`net10.0`**: .NET 10 and later
-- **`netstandard2.0`**: .NET Framework 4.6.1+, .NET Core 2.0+, and other .NET Standard 2.0-compatible runtimes
+- **`net10.0`**: .NET 10 and later (no external dependencies)
+- **`netstandard2.0`**: .NET Framework 4.6.1+, .NET Core 2.0+, and other .NET Standard 2.0-compatible runtimes (depends on `System.Memory`)
 
-Both targets expose the same public API in v1.
+Both targets expose the same compatible `BlastDecoder` / `BlastException` public API.
 
 ## API
 
-In v1, the `Blast` namespace exposes two public types for stream-to-stream decompression:
+The `Blast` namespace exposes two public types for stream-to-stream decompression:
 
 - `BlastDecoder(Stream inputStream, Stream outputStream)` with `Decompress()` (and `MAX_WIN = 4096`)
 - `BlastException`, thrown on malformed data or truncated input, with public message constants for each error condition
@@ -60,4 +62,4 @@ just bench        # full baseline configuration
 just bench-quick  # short job for rapid comparisons
 ```
 
-Both recipes forward optional BenchmarkDotNet arguments (for example `just bench --filter '*datasus*'`). Baseline measurements and methodology are recorded in [docs/benchmarks/baseline.md](docs/benchmarks/baseline.md).
+Both recipes forward optional BenchmarkDotNet arguments (for example `just bench --filter '*datasus*'`). Baseline measurements and methodology are recorded in [docs/benchmarks/baseline.md](docs/benchmarks/baseline.md), and resumable core measurements in [docs/benchmarks/issue-25.md](docs/benchmarks/issue-25.md).
