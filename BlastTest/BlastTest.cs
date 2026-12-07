@@ -211,7 +211,31 @@ namespace BlastTests
 
         [Theory]
         [MemberData(nameof(CorpusCases))]
-        public void decompress_corpus_case(string caseId)
+        public void decompress_corpus_case(string caseId) =>
+            AssertCorpusCase(caseId, (compressed, offset) => Decompress(compressed, offset));
+
+        [Theory]
+        [MemberData(nameof(CorpusCases))]
+        public void decompress_corpus_case_from_input_stream_returning_short_reads(string caseId)
+        {
+            // Each Read returns between 1 and 97 bytes, so the decoder repeatedly resumes with input
+            // tails shorter than the fast loop needs.
+            int seed = 0x7A11;
+            foreach (char c in caseId)
+            {
+                seed = unchecked((seed * 31) + c);
+            }
+
+            AssertCorpusCase(caseId, (compressed, offset) =>
+            {
+                var output = new MemoryStream();
+                var input = new ShortReadStream(compressed, offset, new Random(seed), maxReadSize: 97);
+                new BlastDecoder(input, output).Decompress();
+                return output.ToArray();
+            });
+        }
+
+        private static void AssertCorpusCase(string caseId, Func<byte[], int, byte[]> decompress)
         {
             var manifest = Manifest.Value;
             var entry = manifest.ById[caseId];
@@ -227,7 +251,7 @@ namespace BlastTests
                 entry.Expected.ShouldBeNull($"Error case '{entry.Id}' must not specify an expected output file");
                 entry.ExpectedLength.ShouldBeNull($"Error case '{entry.Id}' must not specify expectedLength");
 
-                var ex = Should.Throw<BlastException>(() => Decompress(compressed, offset));
+                var ex = Should.Throw<BlastException>(() => decompress(compressed, offset));
                 ex.Message.ShouldBe(entry.ExpectedError);
             }
             else
@@ -249,7 +273,7 @@ namespace BlastTests
                     expected = expected.AsSpan(0, entry.ExpectedLength.Value).ToArray();
                 }
 
-                byte[] actual = Decompress(compressed, offset);
+                byte[] actual = decompress(compressed, offset);
 
                 actual.Length.ShouldBe(expected.Length, $"Decompressed length mismatch for '{entry.Id}'");
                 AssertBytesEqual(expected, actual, entry.Id);
@@ -333,6 +357,44 @@ namespace BlastTests
 
             throw new DirectoryNotFoundException(
                 $"Corpus directory 'test-data' with manifest.json not found relative to '{assemblyDir}' or '{Environment.CurrentDirectory}'.");
+        }
+
+        /// <summary>
+        /// Read-only stream that returns a random number of bytes (at most
+        /// <c>maxReadSize</c>) from each <see cref="Read"/> call.
+        /// </summary>
+        private sealed class ShortReadStream : Stream
+        {
+            private readonly byte[] _data;
+            private readonly Random _random;
+            private readonly int _maxReadSize;
+            private int _pos;
+
+            public ShortReadStream(byte[] data, int offset, Random random, int maxReadSize)
+            {
+                _data = data;
+                _pos = offset;
+                _random = random;
+                _maxReadSize = maxReadSize;
+            }
+
+            public override bool CanRead => true;
+            public override bool CanSeek => false;
+            public override bool CanWrite => false;
+            public override long Length => throw new NotSupportedException();
+            public override long Position { get => throw new NotSupportedException(); set => throw new NotSupportedException(); }
+            public override void Flush() { }
+            public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+            public override void SetLength(long value) => throw new NotSupportedException();
+            public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+
+            public override int Read(byte[] buffer, int offset, int count)
+            {
+                int toCopy = Math.Min(Math.Min(count, _data.Length - _pos), _random.Next(1, _maxReadSize + 1));
+                Buffer.BlockCopy(_data, _pos, buffer, offset, toCopy);
+                _pos += toCopy;
+                return toCopy;
+            }
         }
 
         private sealed record CorpusManifest(
