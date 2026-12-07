@@ -27,6 +27,11 @@ namespace Blast
     /// <item><description>Stream terminated by the 16-bit end-of-stream marker (<c>1 0000000 11111111</c>) and zero padding to a byte boundary, even for empty input.</description></item>
     /// </list>
     /// Never throws or catches exceptions.
+    /// <para>
+    /// The specification's encoder algorithm was derived from PKLib's <c>implode.c</c> by
+    /// Ladislav Zezula (StormLib, MIT licence). This implementation was written without reference
+    /// to that code and contains no StormLib code: see <c>LICENSE.md</c>.
+    /// </para>
     /// </remarks>
     internal struct BlastEncoderCore
     {

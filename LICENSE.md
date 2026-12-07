@@ -13,3 +13,15 @@ with a copy residing as a reference [within](https://github.com/jamestelfer/Blas
 
 See the original [blast.h](https://github.com/madler/zlib/blob/master/contrib/blast/blast.h)
 for the terms of the license under which the C implementation was released.
+
+## Implode encoder
+
+The decompressor is a port of `blast.c` to C#, covered by the notice above.
+The implode encoder is different: it is not a port.
+
+The implode encoder is a clean-room implementation written solely from
+[docs/blast-protocol.md](docs/blast-protocol.md). That specification, including the
+match-finding and match-selection algorithm in its encoder guidance, was written from
+PKLib's `implode.c` by Ladislav Zezula (part of [StormLib](https://github.com/ladislav-zezula/StormLib),
+MIT licence). The encoder was written without reference to that code, and contains no
+StormLib code.
