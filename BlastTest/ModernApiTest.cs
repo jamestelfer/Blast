@@ -609,13 +609,17 @@ namespace BlastTests
         {
             string repoRoot = BlastDecoderCoreTest.GetRepositoryRoot();
 
-            // Every library source file reachable from BlastCodec.TryDecompress and the
-            // OperationStatus BlastCodec.Decompress overload must contain no throw/try/catch/finally.
+            // Every library source file reachable from BlastCodec.TryDecompress,
+            // BlastCodec.TryCompress, and the OperationStatus BlastCodec.Decompress / Compress
+            // overloads must contain no throw/try/catch/finally.
             var nonThrowingFiles = new List<string>
             {
                 Path.Combine(repoRoot, "Blast", "Modern", "BlastCodec.NonThrowing.cs"),
                 Path.Combine(repoRoot, "Blast", "Modern", "BlastDecompressOptions.cs"),
                 Path.Combine(repoRoot, "Blast", "Modern", "DbcHeaderReader.cs"),
+                Path.Combine(repoRoot, "Blast", "Modern", "BlastCompressOptions.cs"),
+                Path.Combine(repoRoot, "Blast", "Modern", "BlastEncoderCore.cs"),
+                Path.Combine(repoRoot, "Blast", "Modern", "HuffmanEncodeTables.cs"),
             };
 
             string coreDir = Path.Combine(repoRoot, "Blast", "Core");

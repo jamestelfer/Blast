@@ -1,9 +1,11 @@
 # Blast
 
-A C# decompressor for the PKWare Data Compression Library (DCL) "implode" format
-(often distributed as `implode.dll`), ported from [Mark Adler's](https://github.com/madler/)
-C implementation (`blast.c`, 2003). The format was originally reverse-engineered
-by Ben Rudiak-Gould in 2001.
+A C# compressor and decompressor for the PKWare Data Compression Library (DCL) "implode"
+format (often distributed as `implode.dll`). The decompressor is ported from
+[Mark Adler's](https://github.com/madler/) C implementation (`blast.c`, 2003); the format
+was originally reverse-engineered by Ben Rudiak-Gould in 2001. On `net10.0`, Blast also
+includes a clean-room implode encoder written from [docs/blast-protocol.md](docs/blast-protocol.md)
+and direct DATASUS `.dbc` decoding.
 
 ## Quickstart
 
@@ -33,8 +35,10 @@ The `Blast` package multi-targets `netstandard2.0` and `net10.0`:
 
 - **`net10.0`**: .NET 10 and later (no external dependencies) — includes the compatible
   `BlastDecoder` / `BlastException` API plus asynchronous decoding, `BlastDecompressionStream`,
-  `BlastCodec`, `BlastDecompressOptions`, and direct DATASUS `.dbc` decoding via
-  `BlastInputFormat.DatasusDbc`
+  `BlastCodec`, `BlastDecompressOptions`, direct DATASUS `.dbc` decoding via
+  `BlastInputFormat.DatasusDbc`, and the clean-room implode encoder (`BlastCompressionStream`,
+  `BlastCodec.Compress` / `TryCompress`, `BlastCompressOptions`, `BlastLiteralMode`,
+  `BlastDictionarySize`)
 - **`netstandard2.0`**: .NET Framework 4.6.1+, .NET Core 2.0+, and other .NET Standard 2.0-compatible
   runtimes (depends on `System.Memory`) — exposes the compatible `BlastDecoder` / `BlastException` API
 
@@ -165,6 +169,54 @@ When `InputFormat` is `BlastInputFormat.DatasusDbc`:
   `bytesWritten = 0` from `BlastCodec.TryDecompress`, and returns
   `OperationStatus.InvalidData` with zero counts from the `OperationStatus` overload.
 
+### Clean-room implode encoder (`net10.0`)
+
+`BlastCodec` and `BlastCompressionStream` compress data into PKWare DCL implode streams
+using either binary or ASCII literal coding and a 1,024-, 2,048- or 4,096-byte dictionary:
+
+```csharp
+using System.Buffers;
+using Blast;
+
+var compressOptions = new BlastCompressOptions
+{
+    LiteralMode = BlastLiteralMode.Binary,
+    DictionarySize = BlastDictionarySize.Size4096
+};
+
+// In-memory compression returning a newly allocated byte array
+byte[] compressed = BlastCodec.Compress(inputSpan, compressOptions);
+
+// Zero-allocation compression into a caller-supplied buffer.
+// Never throws: returns false with bytesWritten = 0 when destination is too small
+// or when options are invalid.
+if (BlastCodec.TryCompress(inputSpan, destinationSpan, out int bytesWritten, compressOptions))
+{
+    ReadOnlySpan<byte> stream = destinationSpan[..bytesWritten];
+}
+
+// Exception-free OperationStatus overload (returns DestinationTooSmall when the buffer
+// is too small, and InvalidData with zero counts when options are invalid)
+OperationStatus status = BlastCodec.Compress(
+    inputSpan,
+    destinationSpan,
+    out int consumed,
+    out int written,
+    compressOptions);
+
+// Write-only compressing stream (sync or async; writes the end-of-stream marker on dispose)
+await using (var compressor = new BlastCompressionStream(outputStream, compressOptions, leaveOpen: true))
+{
+    await compressor.WriteAsync(inputMemory, cancellationToken);
+}
+```
+
+Invalid options (an undefined `BlastLiteralMode` or `BlastDictionarySize`) throw
+`ArgumentOutOfRangeException` from the throwing APIs (`BlastCodec.Compress(ReadOnlySpan<byte>)`
+and `BlastCompressionStream`), return `false` with `bytesWritten = 0` from
+`BlastCodec.TryCompress`, and return `OperationStatus.InvalidData` with zero counts from the
+`OperationStatus` `BlastCodec.Compress` overload.
+
 ## Variations from `blast.c`
 
 Some legacy formats store multiple compressed streams back to back, each terminated by an end-of-stream marker. Whereas `blast.c` stops after the first stream, `BlastDecoder` checks for remaining input and continues decompressing concatenated streams until the input is exhausted. Streams that end cleanly on a byte boundary without an explicit end-of-stream marker are also accepted. On `net10.0`, both behaviours can be configured via `BlastDecompressOptions`.
@@ -184,4 +236,4 @@ just bench        # full baseline configuration
 just bench-quick  # short job for rapid comparisons
 ```
 
-Both recipes forward optional BenchmarkDotNet arguments (for example `just bench --filter '*datasus*'`). Baseline measurements and methodology are recorded in [docs/benchmarks/baseline.md](docs/benchmarks/baseline.md), resumable core measurements in [docs/benchmarks/issue-25.md](docs/benchmarks/issue-25.md), and modern API measurements in [docs/benchmarks/issue-26.md](docs/benchmarks/issue-26.md).
+Both recipes forward optional BenchmarkDotNet arguments (for example `just bench --filter '*datasus*'`). Baseline measurements and methodology are recorded in [docs/benchmarks/baseline.md](docs/benchmarks/baseline.md), resumable core measurements in [docs/benchmarks/issue-25.md](docs/benchmarks/issue-25.md), modern API measurements in [docs/benchmarks/issue-26.md](docs/benchmarks/issue-26.md), and encoder ratios and throughput in [docs/benchmarks/encoder.md](docs/benchmarks/encoder.md).

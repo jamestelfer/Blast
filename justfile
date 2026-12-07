@@ -68,6 +68,85 @@ pack version="": restore
 lint-workflows:
     docker run --rm -v "$PWD:/repo:ro" -w /repo ghcr.io/zizmorcore/zizmor:1.33.1@sha256:ecd3ffe6158de1322e05a044ed43749bee12b1dccb7e1a7859bc6ac4b2a1c516 --offline .github
 
+# Verify the clean-room encoder against Mark Adler's independent blast.c reference decoder.
+# Compiles blast.c into a temporary directory, compresses every corpus original in all six
+# (mode, dictionary size) combinations with BlastCodec.Compress, decodes each file with blast.c,
+# and checks byte-for-byte equality against the original. Requires a C compiler (cc).
+verify-encoder: build
+    #!/usr/bin/env bash
+    set -euo pipefail
+    tmp_dir="$(mktemp -d)"
+    trap 'rm -rf "$tmp_dir"' EXIT
+
+    cat > "$tmp_dir/blast_cli.c" << 'EOF'
+    #include <stdio.h>
+    #include <stdlib.h>
+    #include "blast.h"
+
+    struct io_state {
+        FILE *in;
+        FILE *out;
+        unsigned char inbuf[16384];
+    };
+
+    static unsigned in_func(void *how, unsigned char **buf) {
+        struct io_state *s = (struct io_state *)how;
+        *buf = s->inbuf;
+        return (unsigned)fread(s->inbuf, 1, sizeof(s->inbuf), s->in);
+    }
+
+    static int out_func(void *how, unsigned char *buf, unsigned len) {
+        struct io_state *s = (struct io_state *)how;
+        return fwrite(buf, 1, len, s->out) != len;
+    }
+
+    int main(int argc, char **argv) {
+        if (argc != 3) {
+            fprintf(stderr, "Usage: %s <input.blast> <output>\n", argv[0]);
+            return 2;
+        }
+        struct io_state state;
+        state.in = fopen(argv[1], "rb");
+        if (!state.in) { perror("fopen input"); return 3; }
+        state.out = fopen(argv[2], "wb");
+        if (!state.out) { perror("fopen output"); fclose(state.in); return 4; }
+
+        int ret = blast(in_func, &state, out_func, &state);
+        fclose(state.in);
+        fclose(state.out);
+
+        if (ret != 0) {
+            fprintf(stderr, "blast() returned %d for %s\n", ret, argv[1]);
+            return 5;
+        }
+        return 0;
+    }
+    EOF
+
+    cc -O2 -I Blast/reference-code \
+        "$tmp_dir/blast_cli.c" Blast/reference-code/blast.c \
+        -o "$tmp_dir/blast_cli"
+
+    dotnet run --project BlastBenchmarks --configuration Release --no-restore -- \
+        --encode-corpus "$tmp_dir/encoded"
+
+    verified=0
+    while IFS=$'\t' read -r orig_rel variant orig_path blast_path; do
+        decoded="$tmp_dir/decoded.bin"
+        "$tmp_dir/blast_cli" "$blast_path" "$decoded"
+        cmp -s "$orig_path" "$decoded" || {
+            echo "MISMATCH: $orig_rel ($variant)" >&2
+            exit 1
+        }
+        verified=$((verified + 1))
+    done < "$tmp_dir/encoded/index.tsv"
+
+    echo "Verified $verified encoded streams byte-for-byte with Mark Adler's blast.c."
+
+# Print compression ratios for every corpus original in all six (mode, dictionary size) combinations
+encoder-ratios: restore
+    dotnet run --project BlastBenchmarks --configuration Release --no-restore -- --compression-ratios
+
 # Remove build output
 clean:
     dotnet clean

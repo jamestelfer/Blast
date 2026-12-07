@@ -10,7 +10,7 @@ using Blast.Core;
 namespace Blast
 {
     /// <summary>
-    /// Static helpers for decompressing PKWare DCL implode data already held in memory.
+    /// Static helpers for compressing and decompressing PKWare DCL implode data already held in memory.
     /// </summary>
     public static partial class BlastCodec
     {
@@ -104,9 +104,87 @@ namespace Blast
             }
         }
 
+        /// <summary>
+        /// Compresses <paramref name="source"/> into a complete PKWare DCL implode stream and
+        /// returns a newly allocated byte array.
+        /// Throws <see cref="ArgumentOutOfRangeException"/> if <paramref name="options"/>
+        /// specifies an undefined <see cref="BlastLiteralMode"/> or <see cref="BlastDictionarySize"/>.
+        /// </summary>
+        public static byte[] Compress(
+            ReadOnlySpan<byte> source,
+            BlastCompressOptions? options = null)
+        {
+            BlastCompressOptions effective = BlastCompressOptions.ValidateOrDefault(options);
+
+            int initialCapacity = ComputeInitialCompressCapacity(source.Length);
+            byte[] buffer = ArrayPool<byte>.Shared.Rent(initialCapacity);
+            BlastEncoderCore core = BlastEncoderCore.Create(effective.LiteralMode, effective.DictionarySize);
+
+            try
+            {
+                int inPos = 0;
+                int totalWritten = 0;
+
+                while (true)
+                {
+                    OperationStatus status = core.Encode(
+                        source.Slice(inPos),
+                        buffer.AsSpan(totalWritten),
+                        out int consumed,
+                        out int written,
+                        isFinalBlock: true);
+
+                    inPos += consumed;
+                    totalWritten += written;
+
+                    if (status == OperationStatus.Done)
+                    {
+                        byte[] result = GC.AllocateUninitializedArray<byte>(totalWritten);
+                        buffer.AsSpan(0, totalWritten).CopyTo(result);
+                        return result;
+                    }
+
+                    int nextSize = buffer.Length <= Array.MaxLength / 2
+                        ? buffer.Length * 2
+                        : Array.MaxLength;
+                    if (nextSize <= buffer.Length)
+                    {
+                        throw new InvalidOperationException("Compressed output exceeds maximum array length.");
+                    }
+
+                    byte[] grown = ArrayPool<byte>.Shared.Rent(nextSize);
+                    buffer.AsSpan(0, totalWritten).CopyTo(grown);
+                    ArrayPool<byte>.Shared.Return(buffer, clearArray: false);
+                    buffer = grown;
+                }
+            }
+            finally
+            {
+                core.Dispose();
+                ArrayPool<byte>.Shared.Return(buffer, clearArray: false);
+            }
+        }
         private static int ComputeInitialCapacity(int sourceLength)
         {
             long estimated = (long)sourceLength * 4;
+            if (estimated < MinInitialCapacity)
+            {
+                return MinInitialCapacity;
+            }
+
+            if (estimated > MaxInitialCapacity)
+            {
+                return MaxInitialCapacity;
+            }
+
+            return (int)estimated;
+        }
+
+        private static int ComputeInitialCompressCapacity(int sourceLength)
+        {
+            // Worst-case incompressible ASCII output is 14 bits/byte (1.75x) plus header/trailer;
+            // binary incompressible is 9 bits/byte (1.125x). Start at ~1.25x + 64, capped at 1 MB.
+            long estimated = (long)sourceLength + (sourceLength >> 2) + 64;
             if (estimated < MinInitialCapacity)
             {
                 return MinInitialCapacity;

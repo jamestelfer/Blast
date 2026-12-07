@@ -49,6 +49,106 @@ internal static class CorpusLoader
         return new CorpusCase(entry.Id, compressed, expectedLength);
     }
 
+#if !BLAST_NETSTANDARD20
+    /// <summary>
+    /// Loads the uncompressed original payload and target mode/dictionary size for an encoder benchmark case.
+    /// </summary>
+    public static EncodeCorpusCase LoadEncodeCase(string caseId)
+    {
+        var manifest = CachedManifest.Value;
+        var entry = GetBenchmarkEntry(manifest, caseId);
+
+        if (entry.Expected is null)
+        {
+            throw new InvalidOperationException($"Corpus case '{caseId}' has no expected original file.");
+        }
+
+        string expectedPath = Path.Combine(manifest.Directory, entry.Expected);
+        byte[] original = File.ReadAllBytes(expectedPath);
+        if (entry.ExpectedLength.HasValue && entry.ExpectedLength.Value < original.Length)
+        {
+            original = original.AsSpan(0, entry.ExpectedLength.Value).ToArray();
+        }
+
+        Blast.BlastLiteralMode mode = string.Equals(entry.Mode, "ascii", StringComparison.OrdinalIgnoreCase)
+            ? Blast.BlastLiteralMode.Ascii
+            : Blast.BlastLiteralMode.Binary;
+
+        Blast.BlastDictionarySize dictSize = ParseDictionarySize(entry.DictionarySize);
+
+        return new EncodeCorpusCase(entry.Id, original, mode, dictSize);
+    }
+
+    /// <summary>
+    /// Returns every distinct corpus original (from non-error, full-file manifest entries) along
+    /// with a lookup of reference compressed stream sizes keyed by <c>"{original}|{mode}-{dict}"</c>.
+    /// </summary>
+    public static (string CorpusDirectory, string[] Originals, Dictionary<string, int> ReferenceSizes)
+        LoadAllOriginalsAndReferences()
+    {
+        var manifest = CachedManifest.Value;
+
+        var originals = manifest.Entries
+            .Where(e => e.ExpectedError is null && e.Expected is not null && !e.ExpectedLength.HasValue)
+            .Select(e => e.Expected!)
+            .Distinct(StringComparer.Ordinal)
+            .OrderBy(p => p, StringComparer.Ordinal)
+            .ToArray();
+
+        var referenceSizes = new Dictionary<string, int>(StringComparer.Ordinal);
+        foreach (var entry in manifest.Entries)
+        {
+            if (entry.ExpectedError is not null ||
+                entry.Expected is null ||
+                entry.ExpectedLength.HasValue ||
+                entry.Streams != 1 ||
+                string.Equals(entry.Mode, "mixed", StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            int dictInt = TryParseDictionarySizeInt(entry.DictionarySize);
+            if (dictInt == 0)
+            {
+                continue;
+            }
+
+            string key = $"{entry.Expected}|{entry.Mode}-{dictInt}";
+            // Prefer the primary encoder-produced reference file (for example run-100k.binary-4096
+            // over the hand-built run-100k.binary-4096.len518 variant).
+            if (referenceSizes.ContainsKey(key))
+            {
+                continue;
+            }
+
+            string compressedPath = Path.Combine(manifest.Directory, entry.Compressed);
+            byte[] rawCompressed = File.ReadAllBytes(compressedPath);
+            int offset = GetStreamOffset(rawCompressed, entry.Container);
+            referenceSizes[key] = rawCompressed.Length - offset;
+        }
+
+        return (manifest.Directory, originals, referenceSizes);
+    }
+
+    private static Blast.BlastDictionarySize ParseDictionarySize(JsonElement element) =>
+        TryParseDictionarySizeInt(element) switch
+        {
+            1024 => Blast.BlastDictionarySize.Size1024,
+            2048 => Blast.BlastDictionarySize.Size2048,
+            _ => Blast.BlastDictionarySize.Size4096
+        };
+
+    private static int TryParseDictionarySizeInt(JsonElement element)
+    {
+        if (element.ValueKind == JsonValueKind.Number && element.TryGetInt32(out int size))
+        {
+            return size;
+        }
+
+        return 0;
+    }
+#endif
+
     private static CorpusManifestEntry GetBenchmarkEntry(CorpusManifest manifest, string caseId)
     {
         if (!manifest.ById.TryGetValue(caseId, out var entry))
@@ -114,7 +214,7 @@ internal static class CorpusLoader
         }
 
         var byId = entries.ToDictionary(e => e.Id, StringComparer.Ordinal);
-        return new CorpusManifest(corpusDir, byId);
+        return new CorpusManifest(corpusDir, entries, byId);
     }
 
     private static string FindCorpusDirectory()
@@ -145,6 +245,7 @@ internal static class CorpusLoader
 
     private sealed record CorpusManifest(
         string Directory,
+        List<CorpusManifestEntry> Entries,
         Dictionary<string, CorpusManifestEntry> ById);
 
     private sealed class CorpusManifestEntry
@@ -166,6 +267,15 @@ internal static class CorpusLoader
 
         [JsonPropertyName("expectedError")]
         public string? ExpectedError { get; set; }
+
+        [JsonPropertyName("mode")]
+        public string? Mode { get; set; }
+
+        [JsonPropertyName("dictionarySize")]
+        public JsonElement DictionarySize { get; set; }
+
+        [JsonPropertyName("streams")]
+        public int Streams { get; set; }
     }
 }
 
@@ -176,3 +286,14 @@ internal sealed record CorpusCase(
     string Id,
     byte[] CompressedBytes,
     int DecompressedBytes);
+
+#if !BLAST_NETSTANDARD20
+/// <summary>
+/// In-memory representation of a single corpus compression benchmark case.
+/// </summary>
+internal sealed record EncodeCorpusCase(
+    string Id,
+    byte[] OriginalBytes,
+    Blast.BlastLiteralMode Mode,
+    Blast.BlastDictionarySize DictionarySize);
+#endif

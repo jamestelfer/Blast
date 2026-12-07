@@ -38,8 +38,21 @@ namespace BlastTests
             string coreDir = Path.Combine(repoRoot, "Blast", "Core");
             Directory.Exists(coreDir).ShouldBeTrue($"Core source directory '{coreDir}' must exist");
 
-            string[] files = Directory.GetFiles(coreDir, "*.cs", SearchOption.AllDirectories);
+            var files = new List<string>(Directory.GetFiles(coreDir, "*.cs", SearchOption.AllDirectories));
             files.ShouldNotBeEmpty("Blast/Core must contain source files");
+
+            // Encoder core and its static tables (net10.0) are likewise exception-free.
+            string[] encoderCoreFiles =
+            {
+                Path.Combine(repoRoot, "Blast", "Modern", "BlastEncoderCore.cs"),
+                Path.Combine(repoRoot, "Blast", "Modern", "HuffmanEncodeTables.cs")
+            };
+
+            foreach (string encoderFile in encoderCoreFiles)
+            {
+                File.Exists(encoderFile).ShouldBeTrue($"Encoder core source file '{encoderFile}' must exist");
+                files.Add(encoderFile);
+            }
 
             var forbidden = new Regex(@"\b(throw|try|catch|finally)\b", RegexOptions.Compiled);
 

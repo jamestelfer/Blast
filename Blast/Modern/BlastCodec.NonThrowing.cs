@@ -122,5 +122,83 @@ namespace Blast
                 _ => OperationStatus.InvalidData
             };
         }
+
+        /// <summary>
+        /// Attempts to compress <paramref name="source"/> into <paramref name="destination"/>.
+        /// Never throws: returns <see langword="false"/> with <paramref name="bytesWritten"/> set to 0
+        /// when <paramref name="destination"/> is too small or when <paramref name="options"/> is
+        /// invalid (including an undefined <see cref="BlastLiteralMode"/> or
+        /// <see cref="BlastDictionarySize"/>). A <see langword="null"/> <paramref name="options"/>
+        /// reference uses <see cref="BlastCompressOptions.Default"/>.
+        /// </summary>
+        public static bool TryCompress(
+            ReadOnlySpan<byte> source,
+            Span<byte> destination,
+            out int bytesWritten,
+            BlastCompressOptions? options = null)
+        {
+            if (!BlastCompressOptions.TryValidate(options, out BlastCompressOptions effective))
+            {
+                bytesWritten = 0;
+                return false;
+            }
+
+            BlastEncoderCore core = BlastEncoderCore.Create(effective.LiteralMode, effective.DictionarySize);
+
+            OperationStatus status = core.Encode(
+                source,
+                destination,
+                out _,
+                out int written,
+                isFinalBlock: true);
+
+            core.Dispose();
+
+            if (status == OperationStatus.Done)
+            {
+                bytesWritten = written;
+                return true;
+            }
+
+            bytesWritten = 0;
+            return false;
+        }
+
+        /// <summary>
+        /// Low-level, exception-free span compression returning an <see cref="OperationStatus"/>.
+        /// Never throws: returns <see cref="OperationStatus.DestinationTooSmall"/> when
+        /// <paramref name="destination"/> is too small, and <see cref="OperationStatus.InvalidData"/>
+        /// with <paramref name="bytesConsumed"/> and <paramref name="bytesWritten"/> set to 0 when
+        /// <paramref name="options"/> is invalid (including an undefined
+        /// <see cref="BlastLiteralMode"/> or <see cref="BlastDictionarySize"/>). A
+        /// <see langword="null"/> <paramref name="options"/> reference uses
+        /// <see cref="BlastCompressOptions.Default"/>.
+        /// </summary>
+        public static OperationStatus Compress(
+            ReadOnlySpan<byte> source,
+            Span<byte> destination,
+            out int bytesConsumed,
+            out int bytesWritten,
+            BlastCompressOptions? options = null)
+        {
+            if (!BlastCompressOptions.TryValidate(options, out BlastCompressOptions effective))
+            {
+                bytesConsumed = 0;
+                bytesWritten = 0;
+                return OperationStatus.InvalidData;
+            }
+
+            BlastEncoderCore core = BlastEncoderCore.Create(effective.LiteralMode, effective.DictionarySize);
+
+            OperationStatus status = core.Encode(
+                source,
+                destination,
+                out bytesConsumed,
+                out bytesWritten,
+                isFinalBlock: true);
+
+            core.Dispose();
+            return status;
+        }
     }
 }
