@@ -21,11 +21,14 @@ namespace Blast.Core
         public const int LiteralDirectBits = 13;
         public const int LiteralDirectMask = (1 << LiteralDirectBits) - 1;
 
-        // The length and literal tables are indexed by the token bits including the leading flag
-        // (bit 0), which saves a shift on the decode critical path. Entry i holds the decoding of
-        // code bits i >> 1, so both values of the flag bit map to the same entry.
+        // The length table is indexed by the token bits including the leading flag (bit 0), which
+        // saves a shift on the decode critical path. Entry i holds the decoding of code bits i >> 1,
+        // so both values of the flag bit map to the same entry.
         public const int LengthTokenMask = (LengthTableMask << 1) | 1;
-        public const int LiteralTokenMask = (LiteralDirectMask << 1) | 1;
+
+        // A literal token's flag bit is always 0, so masking the token with this value yields the
+        // byte offset of its two-byte entry in LiteralDirectTable, again without a shift.
+        public const int LiteralTokenByteOffsetMask = LiteralDirectMask << 1;
 
         // Compact run-length code lengths from the Blast specification:
         // high nibble + 1 = repeat count, low nibble = bit length.
@@ -60,19 +63,20 @@ namespace Blast.Core
         /// follow it (<see cref="LengthTokenMask"/>). Every shift amount counts from the copy flag (bit 0 of the token), so the
         /// decoder applies them to the bit buffer directly:
         /// <list type="bullet">
-        /// <item>bits 0..5: Huffman code length + 1 (the shift that exposes the extra bits);</item>
+        /// <item>bits 0..5: flag + code length + extra bits (the whole length part of the token);</item>
         /// <item>bit 8: set for the length-2 symbol, selecting the upper half of the distance table;</item>
-        /// <item>bits 9..14: flag + code length + extra bits (the whole length part of the token);</item>
+        /// <item>bits 9..14: Huffman code length + 1 (the shift that exposes the extra bits);</item>
         /// <item>bits 15..22: extra bits mask (<c>(1 &lt;&lt; extra) - 1</c>);</item>
         /// <item>bits 23..31: base copy length (2..264).</item>
         /// </list>
         /// Fields that serve as shift counts sit in the low six bits of their extracted value, so a
-        /// 64-bit shift by the extracted value ignores the higher fields.
+        /// 64-bit shift by the extracted value ignores the higher fields. In particular, shifting the
+        /// bit buffer by the whole entry consumes the length part of the token.
         /// </summary>
         public static readonly uint[] LengthTable;
 
         public const int LengthLen2Flag = 1 << 8;
-        public const int LengthTotalShift = 9;
+        public const int LengthExtraOffsetShift = 9;
         public const int LengthMaskShift = 15;
         public const int LengthBaseShift = 23;
 
@@ -82,21 +86,21 @@ namespace Blast.Core
         /// copies of length 3 or more and entries 256..511 serve length-2 copies, which always carry
         /// two low distance bits. Each entry is indexed by the next eight bits of the token:
         /// <list type="bullet">
-        /// <item>bits 0..5: Huffman code length of the high distance symbol (2..8);</item>
-        /// <item>bits 6..11: code length + low distance bits (the whole distance part of the token);</item>
+        /// <item>bits 0..5: code length + low distance bits (the whole distance part of the token);</item>
+        /// <item>bits 6..11: Huffman code length of the high distance symbol (2..8);</item>
         /// <item>bits 12..17: low distance bits mask;</item>
         /// <item>bits 18..31: <c>(high &lt;&lt; lowBits) + 1</c>, the distance before the low bits are added.</item>
         /// </list>
         /// </summary>
         public static readonly uint[] DistanceTables;
 
-        public const int DistanceTotalShift = 6;
+        public const int DistanceLowOffsetShift = 6;
         public const int DistanceMaskShift = 12;
         public const int DistanceBaseShift = 18;
 
         /// <summary>
-        /// Direct ASCII literal lookup table (16,384 entries, 32 KB) for single-lookup decoding,
-        /// indexed by the literal flag and the 13 bits that follow it (<see cref="LiteralTokenMask"/>).
+        /// Direct 13-bit ASCII literal lookup table (8,192 entries, 16 KB) for single-lookup decoding,
+        /// indexed by the 13 bits that follow the literal flag (see <see cref="LiteralTokenByteOffsetMask"/>).
         /// Bits 0..7 = flag + code bit length (5..14), bits 8..15 = symbol.
         /// </summary>
         public static readonly ushort[] LiteralDirectTable;
@@ -187,9 +191,9 @@ namespace Blast.Core
                 int codeLen = lengths[sym];
                 int extraBits = LengthCodeExtra[sym];
                 int baseLen = LengthCodeBase[sym];
-                uint packed = (uint)(codeLen + 1)
+                uint packed = (uint)(1 + codeLen + extraBits)
                     | (baseLen == 2 ? (uint)LengthLen2Flag : 0u)
-                    | ((uint)(1 + codeLen + extraBits) << LengthTotalShift)
+                    | ((uint)(codeLen + 1) << LengthExtraOffsetShift)
                     | ((uint)((1 << extraBits) - 1) << LengthMaskShift)
                     | ((uint)baseLen << LengthBaseShift);
 
@@ -233,8 +237,8 @@ namespace Blast.Core
                     for (int sym = 0; sym < 64; sym++)
                     {
                         int codeLen = lengths[sym];
-                        uint packed = (uint)codeLen
-                            | ((uint)(codeLen + lowBits) << DistanceTotalShift)
+                        uint packed = (uint)(codeLen + lowBits)
+                            | ((uint)codeLen << DistanceLowOffsetShift)
                             | ((uint)((1 << lowBits) - 1) << DistanceMaskShift)
                             | ((uint)((sym << lowBits) + 1) << DistanceBaseShift);
 
@@ -270,7 +274,7 @@ namespace Blast.Core
                 }
             }
 
-            return WithFlagBit(direct);
+            return direct;
         }
     }
 }

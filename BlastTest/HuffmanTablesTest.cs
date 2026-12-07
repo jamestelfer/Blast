@@ -40,9 +40,9 @@ namespace BlastTests
                 (int sym, int codeLen) = code.Decode(idx);
                 uint entry = HuffmanTables.LengthTable[token];
 
-                ((int)(entry & 0x3F)).ShouldBe(codeLen + 1, $"index {idx}: code length");
+                ((int)((entry >> HuffmanTables.LengthExtraOffsetShift) & 0x3F)).ShouldBe(codeLen + 1, $"index {idx}: code length");
                 ((entry & HuffmanTables.LengthLen2Flag) != 0).ShouldBe(LengthBase[sym] == 2, $"index {idx}: length-2 flag");
-                ((int)((entry >> HuffmanTables.LengthTotalShift) & 0x3F)).ShouldBe(1 + codeLen + LengthExtra[sym], $"index {idx}: token bits");
+                ((int)(entry & 0x3F)).ShouldBe(1 + codeLen + LengthExtra[sym], $"index {idx}: token bits");
                 ((int)((entry >> HuffmanTables.LengthMaskShift) & 0xFF)).ShouldBe((1 << LengthExtra[sym]) - 1, $"index {idx}: extra mask");
                 ((int)(entry >> HuffmanTables.LengthBaseShift)).ShouldBe(LengthBase[sym], $"index {idx}: base length");
             }
@@ -68,8 +68,8 @@ namespace BlastTests
                         uint entry = HuffmanTables.DistanceTables[tableIndex];
                         string where = $"dictBits {dictBits}, len2 {len2}, index {idx}";
 
-                        ((int)(entry & 0x3F)).ShouldBe(codeLen, where + ": code length");
-                        ((int)((entry >> HuffmanTables.DistanceTotalShift) & 0x3F)).ShouldBe(codeLen + lowBits, where + ": token bits");
+                        ((int)((entry >> HuffmanTables.DistanceLowOffsetShift) & 0x3F)).ShouldBe(codeLen, where + ": code length");
+                        ((int)(entry & 0x3F)).ShouldBe(codeLen + lowBits, where + ": token bits");
                         ((int)((entry >> HuffmanTables.DistanceMaskShift) & 0x3F)).ShouldBe((1 << lowBits) - 1, where + ": low mask");
                         ((int)(entry >> HuffmanTables.DistanceBaseShift)).ShouldBe((high << lowBits) + 1, where + ": base distance");
                     }
@@ -81,12 +81,14 @@ namespace BlastTests
         public void literal_table_matches_reference_decoding_for_every_index()
         {
             var code = new ReferenceCode(LiteralCompact, 256);
-            HuffmanTables.LiteralDirectTable.Length.ShouldBe(HuffmanTables.LiteralTokenMask + 1);
-            for (int token = 0; token <= HuffmanTables.LiteralTokenMask; token++)
+            HuffmanTables.LiteralDirectTable.Length.ShouldBe(HuffmanTables.LiteralDirectMask + 1);
+            for (int idx = 0; idx <= HuffmanTables.LiteralDirectMask; idx++)
             {
-                int idx = token >> 1;
                 (int sym, int codeLen) = code.Decode(idx);
-                ushort entry = HuffmanTables.LiteralDirectTable[token];
+                ushort entry = HuffmanTables.LiteralDirectTable[idx];
+
+                // The decoder addresses entries by byte offset taken from the token (flag bit 0).
+                ((idx << 1) & HuffmanTables.LiteralTokenByteOffsetMask).ShouldBe(idx * sizeof(ushort));
 
                 (entry & 0xFF).ShouldBe(codeLen + 1, $"index {idx}: flag + code length");
                 (entry >> 8).ShouldBe(sym, $"index {idx}: symbol");

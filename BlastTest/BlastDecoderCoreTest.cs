@@ -128,8 +128,8 @@ namespace BlastTests
         }
 
         // Output slice sizes either side of the fast-loop entry thresholds: the longest copy (518)
-        // in exact mode, and the longest copy plus the 16-byte overshoot (534) in scratch mode.
-        public static readonly int[] FastLoopBoundaryOutputSizes = { 517, 518, 527, 528, 533, 534, 535, 600 };
+        // and the longest copy plus the 32-byte scratch overshoot (550).
+        public static readonly int[] FastLoopBoundaryOutputSizes = { 517, 518, 519, 527, 528, 549, 550, 551, 600 };
 
         // Input slice sizes either side of the fast loop's 8-byte refill requirement.
         public static readonly int[] FastLoopBoundaryInputSizes = { 7, 8, 9, 64 };

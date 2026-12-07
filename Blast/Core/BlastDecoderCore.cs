@@ -19,8 +19,8 @@ namespace Blast.Core
         private const int EndOfStreamLength = 519;
         private const int MaxCopyLength = 518;
 
-        // Bytes a scratch-mode copy may write past its end (16-byte chunks, rounded up).
-        private const int ScratchCopyOvershoot = 16;
+        // Bytes a scratch-mode copy may write past its end (32-byte steps, rounded up).
+        private const int ScratchCopyOvershoot = 32;
 
         // Flag bits of six consecutive 9-bit binary literal tokens (bits 0, 9, 18, 27, 36, 45).
         private const ulong BinaryBatchFlagMask =
@@ -95,7 +95,8 @@ namespace Blast.Core
         /// <c>allowMissingEndMarker = true</c>) and an optional caller-owned 4 KB history buffer.
         /// Set <paramref name="outputIsScratch"/> only when every output span passed to
         /// <see cref="Decode"/> is a decoder-owned buffer: the hot loop may then overwrite up to
-        /// 16 bytes beyond <c>bytesWritten</c> (never beyond the span) to use wider copies.
+        /// <see cref="ScratchCopyOvershoot"/> bytes beyond <c>bytesWritten</c> (never beyond the
+        /// span) to use wider copies.
         /// </summary>
         public static BlastDecoderCore Create(
             byte[] window = null,
@@ -401,7 +402,7 @@ namespace Blast.Core
             ref uint distTableRef = ref Unsafe.Add(
                 ref HuffmanTables.DistanceTables.GetArrayDataReferenceCompat(),
                 (_dictBits - 4) * HuffmanTables.DistanceTableStride);
-            ref ushort litTableRef = ref HuffmanTables.LiteralDirectTable.GetArrayDataReferenceCompat();
+            ref byte litTableBytes = ref Unsafe.As<ushort, byte>(ref HuffmanTables.LiteralDirectTable.GetArrayDataReferenceCompat());
 
             int fastInLimit = input.Length - 8;
             int fastOutLimit = output.Length - MaxCopyLength
@@ -455,7 +456,7 @@ namespace Blast.Core
                         // Up to four coded literals (at most 14 bits each including the flag).
                         // Entry bits 0..5 hold the flag + code length, so shifting by the entry
                         // consumes the whole literal (C# masks 64-bit shift counts to six bits).
-                        uint entry = Unsafe.Add(ref litTableRef, (int)bitBuf & HuffmanTables.LiteralTokenMask);
+                        uint entry = LiteralEntry(ref litTableBytes, bitBuf);
                         bitBuf >>= (int)entry;
                         bitCount -= (int)(entry & 0xFF);
                         dst = (byte)(entry >> 8);
@@ -465,7 +466,7 @@ namespace Blast.Core
                             continue;
                         }
 
-                        entry = Unsafe.Add(ref litTableRef, (int)bitBuf & HuffmanTables.LiteralTokenMask);
+                        entry = LiteralEntry(ref litTableBytes, bitBuf);
                         bitBuf >>= (int)entry;
                         bitCount -= (int)(entry & 0xFF);
                         Unsafe.Add(ref dst, 1) = (byte)(entry >> 8);
@@ -475,7 +476,7 @@ namespace Blast.Core
                             continue;
                         }
 
-                        entry = Unsafe.Add(ref litTableRef, (int)bitBuf & HuffmanTables.LiteralTokenMask);
+                        entry = LiteralEntry(ref litTableBytes, bitBuf);
                         bitBuf >>= (int)entry;
                         bitCount -= (int)(entry & 0xFF);
                         Unsafe.Add(ref dst, 2) = (byte)(entry >> 8);
@@ -485,7 +486,7 @@ namespace Blast.Core
                             continue;
                         }
 
-                        entry = Unsafe.Add(ref litTableRef, (int)bitBuf & HuffmanTables.LiteralTokenMask);
+                        entry = LiteralEntry(ref litTableBytes, bitBuf);
                         bitBuf >>= (int)entry;
                         bitCount -= (int)(entry & 0xFF);
                         Unsafe.Add(ref dst, 3) = (byte)(entry >> 8);
@@ -497,10 +498,10 @@ namespace Blast.Core
                 // Copy token: length symbol and extra bits, then distance symbol and low bits.
                 uint lenEntry = Unsafe.Add(ref lenTableRef, (int)bitBuf & HuffmanTables.LengthTokenMask);
                 int copyLength = (int)(lenEntry >> HuffmanTables.LengthBaseShift)
-                    + (int)((uint)(bitBuf >> (int)lenEntry) & ((lenEntry >> HuffmanTables.LengthMaskShift) & 0xFF));
-                int lenBits = (int)(lenEntry >> HuffmanTables.LengthTotalShift);
-                bitBuf >>= lenBits;
-                bitCount -= lenBits & 0x3F;
+                    + (int)((uint)(bitBuf >> (int)(lenEntry >> HuffmanTables.LengthExtraOffsetShift))
+                        & ((lenEntry >> HuffmanTables.LengthMaskShift) & 0xFF));
+                bitBuf >>= (int)lenEntry;
+                bitCount -= (int)(lenEntry & 0x3F);
 
                 if (copyLength == EndOfStreamLength)
                 {
@@ -512,10 +513,10 @@ namespace Blast.Core
                 ref uint distHalfRef = ref Unsafe.Add(ref distTableRef, (int)(lenEntry & HuffmanTables.LengthLen2Flag));
                 uint distEntry = Unsafe.Add(ref distHalfRef, (int)bitBuf & HuffmanTables.DistanceTableMask);
                 int copyDistance = (int)(distEntry >> HuffmanTables.DistanceBaseShift)
-                    + (int)((uint)(bitBuf >> (int)distEntry) & ((distEntry >> HuffmanTables.DistanceMaskShift) & 0x3F));
-                int distBits = (int)(distEntry >> HuffmanTables.DistanceTotalShift);
-                bitBuf >>= distBits;
-                bitCount -= distBits & 0x3F;
+                    + (int)((uint)(bitBuf >> (int)(distEntry >> HuffmanTables.DistanceLowOffsetShift))
+                        & ((distEntry >> HuffmanTables.DistanceMaskShift) & 0x3F));
+                bitBuf >>= (int)distEntry;
+                bitCount -= (int)(distEntry & 0x3F);
 
                 if (copyDistance <= outPos - streamOutStart)
                 {
@@ -640,7 +641,7 @@ namespace Blast.Core
                             break;
                         }
 
-                        ushort entry = litTable[(int)bitBuf & HuffmanTables.LiteralTokenMask];
+                        ushort entry = litTable[(int)((bitBuf >> 1) & HuffmanTables.LiteralDirectMask)];
                         literalBits = entry & 0xFF;
                         lit = (byte)(entry >> 8);
                     }
@@ -677,7 +678,7 @@ namespace Blast.Core
                 }
 
                 uint lenEntry = lengthTable[(int)bitBuf & HuffmanTables.LengthTokenMask];
-                int lenBits = (int)((lenEntry >> HuffmanTables.LengthTotalShift) & 0x3F);
+                int lenBits = (int)(lenEntry & 0x3F);
 
                 // Wait until the flag, the full length code and its extra bits are available.
                 if (bitCount < lenBits)
@@ -688,7 +689,8 @@ namespace Blast.Core
                 }
 
                 int copyLength = (int)(lenEntry >> HuffmanTables.LengthBaseShift)
-                    + (int)((uint)(bitBuf >> (int)(lenEntry & 0x3F)) & ((lenEntry >> HuffmanTables.LengthMaskShift) & 0xFF));
+                    + (int)((uint)(bitBuf >> (int)((lenEntry >> HuffmanTables.LengthExtraOffsetShift) & 0x3F))
+                        & ((lenEntry >> HuffmanTables.LengthMaskShift) & 0xFF));
 
                 if (copyLength == EndOfStreamLength)
                 {
@@ -708,7 +710,7 @@ namespace Blast.Core
                 ulong distBitsView = bitBuf >> lenBits;
                 uint distEntry = distanceTables[distTableStart
                     + (int)(((uint)distBitsView & HuffmanTables.DistanceTableMask) | (lenEntry & HuffmanTables.LengthLen2Flag))];
-                int distBits = (int)((distEntry >> HuffmanTables.DistanceTotalShift) & 0x3F);
+                int distBits = (int)(distEntry & 0x3F);
 
                 if (availAfterLen < distBits)
                 {
@@ -718,7 +720,8 @@ namespace Blast.Core
                 }
 
                 int copyDistance = (int)(distEntry >> HuffmanTables.DistanceBaseShift)
-                    + (int)((uint)(distBitsView >> (int)(distEntry & 0x3F)) & ((distEntry >> HuffmanTables.DistanceMaskShift) & 0x3F));
+                    + (int)((uint)(distBitsView >> (int)((distEntry >> HuffmanTables.DistanceLowOffsetShift) & 0x3F))
+                        & ((distEntry >> HuffmanTables.DistanceMaskShift) & 0x3F));
 
                 if (copyDistance > outPos - histBase)
                 {
@@ -933,14 +936,18 @@ namespace Blast.Core
             {
                 if (scratch)
                 {
+                    // Two sequential 16-byte chunks per step stay correct for any distance of at
+                    // least 16, and a 32-byte first step covers most copies without a loop.
                     Copy16(ref dst, ref src, 0);
-                    if (length > 16)
+                    Copy16(ref dst, ref src, 16);
+                    if (length > 32)
                     {
-                        int i = 16;
+                        int i = 32;
                         do
                         {
                             Copy16(ref dst, ref src, i);
-                            i += 16;
+                            Copy16(ref dst, ref src, i + 16);
+                            i += 32;
                         }
                         while (i < length);
                     }
@@ -1217,6 +1224,19 @@ namespace Blast.Core
             }
 
             return outPos;
+        }
+
+        /// <summary>
+        /// Looks up the literal table entry for the coded literal token at the bottom of
+        /// <paramref name="bitBuf"/>, whose flag bit must be 0.
+        /// </summary>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private static uint LiteralEntry(ref byte litTableBytes, ulong bitBuf)
+        {
+            // A 64-bit offset avoids a sign extension on the decode critical path.
+            return Unsafe.As<byte, ushort>(ref Unsafe.AddByteOffset(
+                ref litTableBytes,
+                (IntPtr)(long)(bitBuf & HuffmanTables.LiteralTokenByteOffsetMask)));
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
