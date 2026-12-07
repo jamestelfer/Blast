@@ -46,32 +46,59 @@ namespace Blast.Core
             0, 0, 0, 0, 0, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8
         };
 
+        /// <summary>Number of distance table entries per dictionary size (two 256-entry halves).</summary>
+        public const int DistanceTableStride = 2 << DistanceTableBits;
+
         /// <summary>
-        /// Packed 7-bit length lookup table (128 entries).
-        /// Bits 0..3: Huffman code bit length (2..7).
-        /// Bits 4..7: extra bits count (0..8).
-        /// Bits 8..15: total token bits after the 1-bit flag (codeLen + extraBits, 2..15).
-        /// Bits 16..31: base copy length (2..264).
+        /// Packed 7-bit length lookup table (128 entries), indexed by the seven bits that follow the
+        /// copy flag. Every shift amount counts from the copy flag (bit 0 of the token), so the
+        /// decoder applies them to the bit buffer directly:
+        /// <list type="bullet">
+        /// <item>bits 0..5: Huffman code length + 1 (the shift that exposes the extra bits);</item>
+        /// <item>bit 8: set for the length-2 symbol, selecting the upper half of the distance table;</item>
+        /// <item>bits 9..14: flag + code length + extra bits (the whole length part of the token);</item>
+        /// <item>bits 15..22: extra bits mask (<c>(1 &lt;&lt; extra) - 1</c>);</item>
+        /// <item>bits 23..31: base copy length (2..264).</item>
+        /// </list>
+        /// Fields that serve as shift counts sit in the low six bits of their extracted value, so a
+        /// 64-bit shift by the extracted value ignores the higher fields.
         /// </summary>
         public static readonly uint[] LengthTable;
 
-        /// <summary>
-        /// Packed 8-bit distance high-code lookup table (256 entries).
-        /// Bits 0..7: distance high symbol (0..63).
-        /// Bits 8..15: Huffman code bit length (2..8).
-        /// </summary>
-        public static readonly ushort[] DistanceTable;
+        public const int LengthLen2Flag = 1 << 8;
+        public const int LengthTotalShift = 9;
+        public const int LengthMaskShift = 15;
+        public const int LengthBaseShift = 23;
 
         /// <summary>
-        /// Direct 13-bit ASCII literal lookup table (8,192 entries, 16 KB) for single-lookup decoding.
-        /// Bits 0..7 = symbol, bits 8..15 = code bit length (4..13).
+        /// Packed distance lookup tables, one block of <see cref="DistanceTableStride"/> entries per
+        /// dictionary size (4, 5 and 6 low bits, in that order). Within a block, entries 0..255 serve
+        /// copies of length 3 or more and entries 256..511 serve length-2 copies, which always carry
+        /// two low distance bits. Each entry is indexed by the next eight bits of the token:
+        /// <list type="bullet">
+        /// <item>bits 0..5: Huffman code length of the high distance symbol (2..8);</item>
+        /// <item>bits 6..11: code length + low distance bits (the whole distance part of the token);</item>
+        /// <item>bits 12..17: low distance bits mask;</item>
+        /// <item>bits 18..31: <c>(high &lt;&lt; lowBits) + 1</c>, the distance before the low bits are added.</item>
+        /// </list>
+        /// </summary>
+        public static readonly uint[] DistanceTables;
+
+        public const int DistanceTotalShift = 6;
+        public const int DistanceMaskShift = 12;
+        public const int DistanceBaseShift = 18;
+
+        /// <summary>
+        /// Direct 13-bit ASCII literal lookup table (8,192 entries, 16 KB) for single-lookup decoding,
+        /// indexed by the 13 bits that follow the literal flag.
+        /// Bits 0..7 = flag + code bit length (5..14), bits 8..15 = symbol.
         /// </summary>
         public static readonly ushort[] LiteralDirectTable;
 
         static HuffmanTables()
         {
             LengthTable = BuildLengthTable();
-            DistanceTable = BuildDistanceTable();
+            DistanceTables = BuildDistanceTables();
             LiteralDirectTable = BuildLiteralDirectTable();
         }
 
@@ -153,12 +180,12 @@ namespace Blast.Core
             {
                 int codeLen = lengths[sym];
                 int extraBits = LengthCodeExtra[sym];
-                int totalBits = codeLen + extraBits;
                 int baseLen = LengthCodeBase[sym];
-                uint packed = (uint)codeLen
-                    | ((uint)extraBits << 4)
-                    | ((uint)totalBits << 8)
-                    | ((uint)baseLen << 16);
+                uint packed = (uint)(codeLen + 1)
+                    | (baseLen == 2 ? (uint)LengthLen2Flag : 0u)
+                    | ((uint)(1 + codeLen + extraBits) << LengthTotalShift)
+                    | ((uint)((1 << extraBits) - 1) << LengthMaskShift)
+                    | ((uint)baseLen << LengthBaseShift);
 
                 int step = 1 << codeLen;
                 for (int idx = reversedCodes[sym]; idx < tableSize; idx += step)
@@ -170,26 +197,40 @@ namespace Blast.Core
             return table;
         }
 
-        private static ushort[] BuildDistanceTable()
+        private static uint[] BuildDistanceTables()
         {
             byte[] lengths = ExpandLengths(DistanceBitLengths, 64);
             ComputeCanonicalStreamCodes(lengths, out ushort[] reversedCodes);
 
-            int tableSize = 1 << DistanceTableBits;
-            ushort[] table = new ushort[tableSize];
+            int halfSize = 1 << DistanceTableBits;
+            uint[] tables = new uint[3 * DistanceTableStride];
 
-            for (int sym = 0; sym < 64; sym++)
+            for (int dictBits = 4; dictBits <= 6; dictBits++)
             {
-                int codeLen = lengths[sym];
-                ushort packed = (ushort)(sym | (codeLen << 8));
-                int step = 1 << codeLen;
-                for (int idx = reversedCodes[sym]; idx < tableSize; idx += step)
+                int blockStart = (dictBits - 4) * DistanceTableStride;
+                for (int half = 0; half < 2; half++)
                 {
-                    table[idx] = packed;
+                    int lowBits = half == 0 ? dictBits : 2;
+                    int halfStart = blockStart + (half * halfSize);
+
+                    for (int sym = 0; sym < 64; sym++)
+                    {
+                        int codeLen = lengths[sym];
+                        uint packed = (uint)codeLen
+                            | ((uint)(codeLen + lowBits) << DistanceTotalShift)
+                            | ((uint)((1 << lowBits) - 1) << DistanceMaskShift)
+                            | ((uint)((sym << lowBits) + 1) << DistanceBaseShift);
+
+                        int step = 1 << codeLen;
+                        for (int idx = reversedCodes[sym]; idx < halfSize; idx += step)
+                        {
+                            tables[halfStart + idx] = packed;
+                        }
+                    }
                 }
             }
 
-            return table;
+            return tables;
         }
 
         private static ushort[] BuildLiteralDirectTable()
@@ -203,7 +244,7 @@ namespace Blast.Core
             for (int sym = 0; sym < 256; sym++)
             {
                 int codeLen = lengths[sym];
-                ushort packed = (ushort)(sym | (codeLen << 8));
+                ushort packed = (ushort)((codeLen + 1) | (sym << 8));
 
                 int directStep = 1 << codeLen;
                 for (int idx = reversedCodes[sym]; idx < directSize; idx += directStep)

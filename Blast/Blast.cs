@@ -87,7 +87,8 @@ namespace Blast
             BlastDecoderCore core = BlastDecoderCore.Create(
                 window: windowBuffer,
                 multiStream: _allowConcatenatedStreams,
-                allowMissingEndMarker: _allowMissingEndMarker);
+                allowMissingEndMarker: _allowMissingEndMarker,
+                outputIsScratch: true);
 #if NET
             bool useDbc = _inputFormat == BlastInputFormat.DatasusDbc;
             DbcHeaderReader dbc = useDbc ? DbcHeaderReader.Create() : default;
