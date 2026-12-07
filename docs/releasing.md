@@ -6,9 +6,9 @@ This guide describes how Blast is released to NuGet and GitHub Releases, and the
 
 Releases follow the shared [`chinmina/.github`](https://github.com/chinmina/.github) release pipeline pattern, adapted for .NET / NuGet where `goreleaser-release.yml` does not apply:
 
-1. **Conventional Commits on `master`** drive version selection. Pull request titles are checked by `.github/workflows/pr-title.yml` (calling `chinmina/.github/.github/workflows/conventional-pr-title.yml@verified-actions`) and merged via squash merge only.
+1. **Conventional Commits on `main`** drive version selection. Pull request titles are checked by `.github/workflows/pr-title.yml` (calling `chinmina/.github/.github/workflows/conventional-pr-title.yml@verified-actions`) and merged via squash merge only.
 2. **Release PR and draft release** are managed by `.github/workflows/release-please.yml`, which calls `chinmina/.github/.github/workflows/release-please.yml@verified-actions` using the keyless `octo-sts` token source in the `automation` environment.
-   - Merging commits to `master` opens or updates a Release PR.
+   - Merging commits to `main` opens or updates a Release PR.
    - Merging the Release PR creates a **draft** GitHub Release and pushes its `v*` tag using the minted `octo-sts` installation token (so the tag push triggers downstream workflows).
 3. **Build, attest, and publish** run in `.github/workflows/release.yml` on `v*` tag pushes, in the `release` environment:
    - Mints a scoped `contents: write` GitHub token via `octo-sts` (`release-Blast`).
@@ -24,7 +24,7 @@ Blast uses the same two standard GitHub Environments as `chinmina/.github`, with
 
 | Environment | Used by | Deployment policy | Variables / Secrets |
 | ----------- | ------- | ----------------- | ------------------- |
-| `automation` | `.github/workflows/release-please.yml` (via `chinmina/.github`) | Branch `master` (`type=branch`) | None (keyless `octo-sts`) |
+| `automation` | `.github/workflows/release-please.yml` (via `chinmina/.github`) | Branch `main` (`type=branch`) | None (keyless `octo-sts`) |
 | `release` | `.github/workflows/release.yml` | Tags `v*` (`type=tag`) | Variable `NUGET_USER` (nuget.org account username); no secrets |
 
 ## One-time setup
@@ -49,12 +49,12 @@ gh api --method PATCH repos/jamestelfer/Blast \
 Create the `automation` and `release` environments with their deployment policies before the first run (GitHub creates missing environments without protection rules):
 
 ```sh
-# automation: restricted to master
+# automation: restricted to main
 gh api --method PUT repos/jamestelfer/Blast/environments/automation \
   -F 'deployment_branch_policy[protected_branches]=false' \
   -F 'deployment_branch_policy[custom_branch_policies]=true'
 gh api --method POST repos/jamestelfer/Blast/environments/automation/deployment-branch-policies \
-  -f name=master -f type=branch
+  -f name=main -f type=branch
 
 # release: restricted to v* tags
 gh api --method PUT repos/jamestelfer/Blast/environments/release \
@@ -89,7 +89,7 @@ Add two trust policies to `jamestelfer/.github` under `.github/chainguard/` and 
 issuer: https://token.actions.githubusercontent.com
 subject: repo:jamestelfer@792299/Blast@3970775:environment:automation
 claim_pattern:
-  ref: 'refs/heads/master'
+  ref: 'refs/heads/main'
 
 permissions:
   contents: write
@@ -114,7 +114,7 @@ repositories:
   - Blast
 ```
 
-Note the exact casing (`Blast`, `refs/heads/master`), because `octo-sts` resolves `format('release-please-{0}', github.event.repository.name)` and `format('release-{0}', github.event.repository.name)` against the repository name and compares OIDC claims case-sensitively.
+Note the exact casing (`Blast`, `refs/heads/main`), because `octo-sts` resolves `format('release-please-{0}', github.event.repository.name)` and `format('release-{0}', github.event.repository.name)` against the repository name and compares OIDC claims case-sensitively.
 
 If a tag ruleset restricting `v*` creation is added later, grant the `octo-sts` GitHub App an `always` bypass on that ruleset.
 
@@ -150,11 +150,11 @@ Audit workflows locally with the pinned `zizmor` Docker container:
 just lint-workflows
 ```
 
-CI runs the same `just lint-workflows` check on every pull request and push to `master`.
+CI runs the same `just lint-workflows` check on every pull request and push to `main`.
 
 ## Performing a release
 
-1. Merge PRs to `master` with Conventional Commit titles.
+1. Merge PRs to `main` with Conventional Commit titles.
 2. Wait for the `release-please` workflow to open or update the Release PR (`autorelease: pending`).
 3. Review and merge the Release PR. `release-please` creates the draft GitHub Release and pushes the `vX.Y.Z` tag.
 4. Wait for the `release` workflow triggered by the tag push to complete.
@@ -174,4 +174,4 @@ gh release verify-asset v1.0.0 Blast.1.0.0.nupkg --repo jamestelfer/Blast
 ## Release plan (v1.0.0 and v2.0.0)
 
 - **v1.0.0 (`initial-version` in `release-please-config.json`):** ships the compatible, multi-targeted (`netstandard2.0` + `net10.0`) baseline from Stack 1 (`#30` → `#36` → this release PR).
-- **v2.0.0:** once Stack 1 merges and `v1.0.0` is published, Stack 2 (`#37`–`#40`) rebases onto `master` and ships the resumable core, modern `net10.0` APIs, DATASUS `.dbc` support, and clean-room implode encoder. Remove `initial-version` or include a breaking-change footer / `Release-As: 2.0.0` trailer as appropriate to cut `v2.0.0`.
+- **v2.0.0:** once Stack 1 merges and `v1.0.0` is published, Stack 2 (`#37`–`#40`) rebases onto `main` and ships the resumable core, modern `net10.0` APIs, DATASUS `.dbc` support, and clean-room implode encoder. Remove `initial-version` or include a breaking-change footer / `Release-As: 2.0.0` trailer as appropriate to cut `v2.0.0`.

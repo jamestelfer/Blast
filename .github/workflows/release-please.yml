@@ -5,7 +5,7 @@ name: release-please
 
 on:
   push:
-    branches: [master]
+    branches: [main]
 
 permissions: {}
 
