@@ -228,6 +228,10 @@ Some legacy formats store multiple compressed streams back to back, each termina
 - Detailed protocol description of this decoder's behaviour: [docs/protocol.md](docs/protocol.md)
 - Standalone wire format specification: [docs/blast-protocol.md](docs/blast-protocol.md)
 
+## Performance
+
+Since v2.0.0, `BlastDecoder.Decompress()` is 2.5×–8.8× faster than v1.0.0 on both `netstandard2.0` and `net10.0`. For example, it decodes the DATASUS `.dbc` sample at 1,142 MB/s against 345 MB/s, and English text at about 350 MB/s against 85 MB/s. Per-call allocation drops from 24.3 KB to 168 B, because decoder buffers are rented from `ArrayPool<byte>.Shared`. On `net10.0`, `BlastCodec.TryDecompress` allocates nothing. Figures come from a Raspberry Pi 5 (Cortex-A76, .NET 10); see [docs/benchmarks/issue-25.md](docs/benchmarks/issue-25.md).
+
 ## Benchmarks
 
 Decompression throughput and allocation benchmarks live in `BlastBenchmarks/` and run via `just`:
