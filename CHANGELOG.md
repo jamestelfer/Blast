@@ -1,5 +1,19 @@
 # Changelog
 
+## [2.0.0](https://github.com/jamestelfer/Blast/compare/v1.0.0...v2.0.0) (2026-12-07)
+
+
+### Features
+
+* add async, stream and in-memory APIs for net10.0 ([#38](https://github.com/jamestelfer/Blast/issues/38)) ([91bbf41](https://github.com/jamestelfer/Blast/commit/91bbf41d197d6a5098abdfa239fd3e232418836d))
+* add clean-room PKWare DCL implode encoder for net10.0 ([#40](https://github.com/jamestelfer/Blast/issues/40)) ([af7e055](https://github.com/jamestelfer/Blast/commit/af7e055354a620c6c43968b4340e8a002cd72411))
+* decode DATASUS .dbc files directly to .dbf on net10.0 ([#39](https://github.com/jamestelfer/Blast/issues/39)) ([b068f97](https://github.com/jamestelfer/Blast/commit/b068f97a8a601e179031d52b993c9bc14816905a))
+
+
+### Performance Improvements
+
+* replace decoder internals with resumable, status-based core ([#37](https://github.com/jamestelfer/Blast/issues/37)) ([3fde7c9](https://github.com/jamestelfer/Blast/commit/3fde7c9b43c32fc85cb8d3fd90bf2ac0b4b40514))
+
 ## 1.0.0 (2026-12-07)
 
 
