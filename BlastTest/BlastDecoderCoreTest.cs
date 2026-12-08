@@ -118,6 +118,124 @@ namespace BlastTests
             RunChunkedAndAssert(caseId, compressed, expected, expectedReason, inputChunk: 0, outputChunk: 0, new Random(seed));
         }
 
+        public static IEnumerable<object[]> CorpusCasesInBothOutputModes()
+        {
+            return Manifest.Value.Entries.SelectMany(entry => new[]
+            {
+                new object[] { entry.Id, false },
+                new object[] { entry.Id, true }
+            });
+        }
+
+        // Output slice sizes either side of the fast-loop entry thresholds: the longest copy (518)
+        // and the longest copy plus the 32-byte scratch overshoot (550).
+        public static readonly int[] FastLoopBoundaryOutputSizes = { 517, 518, 519, 527, 528, 549, 550, 551, 600 };
+
+        // Input slice sizes either side of the fast loop's 8-byte refill requirement.
+        public static readonly int[] FastLoopBoundaryInputSizes = { 7, 8, 9, 64 };
+
+        [Theory]
+        [MemberData(nameof(CorpusCasesInBothOutputModes))]
+        public void core_decodes_corpus_with_output_slices_at_fast_loop_boundaries(string caseId, bool outputIsScratch)
+        {
+            var (compressed, expected, expectedReason) = LoadCase(caseId);
+            foreach (int outputSize in FastLoopBoundaryOutputSizes)
+            {
+                RunResumableAndAssert(
+                    $"{caseId}:out-{outputSize}",
+                    compressed,
+                    expected,
+                    expectedReason,
+                    nextInputStep: () => compressed.Length,
+                    nextOutputSize: () => outputSize,
+                    outputIsScratch);
+            }
+        }
+
+        [Theory]
+        [MemberData(nameof(CorpusCasesInBothOutputModes))]
+        public void core_decodes_corpus_with_input_slices_at_fast_loop_boundaries(string caseId, bool outputIsScratch)
+        {
+            var (compressed, expected, expectedReason) = LoadCase(caseId);
+            foreach (int inputSize in FastLoopBoundaryInputSizes)
+            {
+                RunResumableAndAssert(
+                    $"{caseId}:in-{inputSize}",
+                    compressed,
+                    expected,
+                    expectedReason,
+                    nextInputStep: () => inputSize,
+                    nextOutputSize: () => 4096,
+                    outputIsScratch);
+            }
+        }
+
+        [Theory]
+        [MemberData(nameof(CorpusCasesInBothOutputModes))]
+        public void core_decodes_corpus_with_random_fast_loop_slices(string caseId, bool outputIsScratch)
+        {
+            var (compressed, expected, expectedReason) = LoadCase(caseId);
+            int seed = outputIsScratch ? 0x5C7A7C : 0xE4AC7;
+            foreach (char c in caseId)
+            {
+                seed = unchecked((seed * 31) + c);
+            }
+
+            var random = new Random(seed);
+            RunResumableAndAssert(
+                caseId,
+                compressed,
+                expected,
+                expectedReason,
+                nextInputStep: () => random.Next(1, 513),
+                nextOutputSize: () => random.Next(512, 4097),
+                outputIsScratch);
+        }
+
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public void core_rejects_second_stream_copy_reaching_before_its_start(bool outputIsScratch)
+        {
+            // The first stream fills enough output that a stale history would satisfy the copy, and
+            // enough input follows the copy for the fast loop to decode it.
+            byte[] first = BuildBinaryLiteralStreamWithEos(600, nonZeroPadding: false);
+            byte[] firstOutput = Enumerable.Range(0, 600).Select(i => (byte)('A' + (i % 26))).ToArray();
+
+            byte[] secondLiterals = Enumerable.Range(0, 20).Select(i => (byte)(0x30 + i)).ToArray();
+            byte[] trailingLiterals = Enumerable.Range(0, 40).Select(i => (byte)(0x60 + i)).ToArray();
+
+            // Distance 20 reaches exactly the first byte of the second stream: valid.
+            byte[] valid = first.Concat(BuildBinaryStreamWithShortCopy(secondLiterals, 20, trailingLiterals)).ToArray();
+            byte[] validExpected = firstOutput
+                .Concat(secondLiterals)
+                .Concat(secondLiterals.Take(3))
+                .Concat(trailingLiterals)
+                .ToArray();
+
+            // Distance 21 reaches one byte before the second stream starts: invalid.
+            byte[] invalid = first.Concat(BuildBinaryStreamWithShortCopy(secondLiterals, 21, trailingLiterals)).ToArray();
+
+            RunResumableAndAssert("second-stream-dist-20", valid, validExpected, null, () => valid.Length, () => 8192, outputIsScratch);
+            RunResumableAndAssert("second-stream-dist-21", invalid, null, BlastErrorReason.DistanceTooFarBack, () => invalid.Length, () => 8192, outputIsScratch);
+            RunResumableAndAssert("second-stream-dist-21:chunked", invalid, null, BlastErrorReason.DistanceTooFarBack, () => 9, () => 600, outputIsScratch);
+
+            // Single call: every byte decoded before the invalid copy must still be reported.
+            var core = BlastDecoderCore.Create(outputIsScratch: outputIsScratch);
+            try
+            {
+                byte[] output = new byte[8192];
+                DecodeStatus status = core.Decode(invalid, output, out _, out int written, isFinalBlock: true);
+                status.ShouldBe(DecodeStatus.InvalidData);
+                core.ErrorReason.ShouldBe(BlastErrorReason.DistanceTooFarBack);
+                output.AsSpan(0, written).ToArray().ShouldBe(firstOutput.Concat(secondLiterals).ToArray());
+            }
+            finally
+            {
+                core.Dispose();
+            }
+        }
+
         [Fact]
         public void core_stops_at_exact_stream_end_when_multi_stream_disabled()
         {
@@ -737,6 +855,64 @@ namespace BlastTests
             return ms.ToArray();
         }
 
+        /// <summary>
+        /// Builds a binary-literal stream with a 4096-byte dictionary: <paramref name="before"/> as
+        /// literals, a length-3 copy at <paramref name="distance"/> (1..64), <paramref name="after"/>
+        /// as literals, then the end-of-stream marker.
+        /// </summary>
+        private static byte[] BuildBinaryStreamWithShortCopy(byte[] before, int distance, byte[] after)
+        {
+            distance.ShouldBeInRange(1, 64);
+            using var ms = new MemoryStream();
+            ms.WriteByte(0x00); // uncoded literals
+            ms.WriteByte(0x06); // k = 6 -> 4096-byte dictionary
+            ulong buf = 0;
+            int count = 0;
+
+            void WriteBits(uint val, int bits)
+            {
+                buf |= (ulong)val << count;
+                count += bits;
+                while (count >= 8)
+                {
+                    ms.WriteByte((byte)buf);
+                    buf >>= 8;
+                    count -= 8;
+                }
+            }
+
+            foreach (byte b in before)
+            {
+                WriteBits(0, 1);
+                WriteBits(b, 8);
+            }
+
+            // Copy of length 3 (length symbol 0: 2 one bits); distance symbol 0 (2 one bits) and
+            // six low bits of distance - 1.
+            WriteBits(1, 1);
+            WriteBits(0b11, 2);
+            WriteBits(0b11, 2);
+            WriteBits((uint)(distance - 1), 6);
+
+            foreach (byte b in after)
+            {
+                WriteBits(0, 1);
+                WriteBits(b, 8);
+            }
+
+            // End-of-stream marker.
+            WriteBits(1, 1);
+            WriteBits(0, 7);
+            WriteBits(0xFF, 8);
+
+            if (count > 0)
+            {
+                ms.WriteByte((byte)buf);
+            }
+
+            return ms.ToArray();
+        }
+
         private sealed class ThrowingWriteStream : Stream
         {
             public override bool CanRead => false;
@@ -789,7 +965,28 @@ namespace BlastTests
             int outputChunk,
             Random random)
         {
-            var core = BlastDecoderCore.Create(multiStream: true, allowMissingEndMarker: true);
+            Func<int> nextInputStep = random is not null ? () => random.Next(1, 33) : () => Math.Max(inputChunk, 1);
+            Func<int> nextOutputSize = random is not null ? () => random.Next(1, 257) : () => Math.Max(outputChunk, 1);
+            RunResumableAndAssert(caseId, compressed, expected, expectedReason, nextInputStep, nextOutputSize, outputIsScratch: false);
+        }
+
+        /// <summary>
+        /// Decodes <paramref name="compressed"/> through repeated <see cref="BlastDecoderCore.Decode"/>
+        /// calls whose input and output slice sizes come from the supplied generators, and checks the
+        /// result. Every output slice is followed by guard bytes that must never change; in exact mode
+        /// the bytes of the slice beyond <c>bytesWritten</c> must not change either.
+        /// </summary>
+        private static void RunResumableAndAssert(
+            string caseId,
+            byte[] compressed,
+            byte[] expected,
+            BlastErrorReason? expectedReason,
+            Func<int> nextInputStep,
+            Func<int> nextOutputSize,
+            bool outputIsScratch)
+        {
+            const int GuardBytes = 64;
+            var core = BlastDecoderCore.Create(multiStream: true, allowMissingEndMarker: true, outputIsScratch: outputIsScratch);
             try
             {
                 var result = new MemoryStream(expected?.Length ?? 0);
@@ -797,8 +994,9 @@ namespace BlastTests
                 int inLen = compressed.Length;
                 int inWindowEnd = 0;
                 bool inputExhausted = false;
-                byte[] outScratch = new byte[random is not null ? 4096 : Math.Max(outputChunk, 1)];
+                byte[] outScratch = new byte[4096 + GuardBytes];
                 int stallGuard = 0;
+                int call = 0;
 
                 while (true)
                 {
@@ -810,16 +1008,20 @@ namespace BlastTests
                         }
                         else
                         {
-                            int step = random is not null ? random.Next(1, 33) : Math.Max(inputChunk, 1);
-                            inWindowEnd = Math.Min(inLen, inWindowEnd + step);
+                            inWindowEnd = (int)Math.Min(inLen, (long)inWindowEnd + nextInputStep());
                         }
                     }
 
-                    int outSize = random is not null ? random.Next(1, 257) : Math.Max(outputChunk, 1);
-                    if (outSize > outScratch.Length)
+                    int outSize = nextOutputSize();
+                    if (outSize + GuardBytes > outScratch.Length)
                     {
-                        outScratch = new byte[outSize];
+                        outScratch = new byte[outSize + GuardBytes];
                     }
+
+                    // Vary the canary so that a stray write of a matching value is unlikely to hide.
+                    byte canary = (byte)(0xA5 ^ call++);
+                    int canaryStart = outputIsScratch ? outSize : 0;
+                    outScratch.AsSpan(canaryStart, outSize + GuardBytes - canaryStart).Fill(canary);
 
                     bool isFinal = inputExhausted && inPos == inLen;
                     var inSlice = compressed.AsSpan(inPos, inWindowEnd - inPos);
@@ -830,6 +1032,15 @@ namespace BlastTests
                     consumed.ShouldBeLessThanOrEqualTo(inSlice.Length);
                     written.ShouldBeGreaterThanOrEqualTo(0);
                     written.ShouldBeLessThanOrEqualTo(outSlice.Length);
+
+                    int untouchedFrom = outputIsScratch ? outSize : written;
+                    int changed = outScratch.AsSpan(untouchedFrom, outSize + GuardBytes - untouchedFrom).IndexOfAnyExcept(canary);
+                    if (changed >= 0)
+                    {
+                        Assert.Fail(
+                            $"Case '{caseId}' wrote output byte {untouchedFrom + changed} beyond the permitted range "
+                            + $"(written {written}, slice {outSize}, scratch {outputIsScratch}).");
+                    }
 
                     inPos += consumed;
                     if (written > 0)
@@ -860,8 +1071,7 @@ namespace BlastTests
                     {
                         if (inWindowEnd < inLen)
                         {
-                            int step = random is not null ? random.Next(1, 33) : Math.Max(inputChunk, 1);
-                            inWindowEnd = Math.Min(inLen, inWindowEnd + step);
+                            inWindowEnd = (int)Math.Min(inLen, (long)inWindowEnd + nextInputStep());
                         }
                         else if (!inputExhausted)
                         {

@@ -33,7 +33,8 @@ namespace Blast
             BlastDecoderCore core = BlastDecoderCore.Create(
                 window: null,
                 multiStream: useDbc ? false : effective.AllowConcatenatedStreams,
-                allowMissingEndMarker: effective.AllowMissingEndMarker);
+                allowMissingEndMarker: effective.AllowMissingEndMarker,
+                outputIsScratch: true);
             DbcHeaderReader dbc = useDbc ? DbcHeaderReader.Create() : default;
 
             try

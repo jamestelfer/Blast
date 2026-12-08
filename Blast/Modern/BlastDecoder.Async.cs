@@ -58,7 +58,8 @@ namespace Blast
                 core = BlastDecoderCore.Create(
                     window: windowBuffer,
                     multiStream: _allowConcatenatedStreams,
-                    allowMissingEndMarker: _allowMissingEndMarker);
+                    allowMissingEndMarker: _allowMissingEndMarker,
+                    outputIsScratch: true);
 
                 int inputOffset = 0;
                 int inputCount = 0;

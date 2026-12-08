@@ -23,6 +23,7 @@
     <Compile Include="..\BlastTest\BlastTest.cs" Link="BlastTest.cs" />
     <Compile Include="..\BlastTest\BlastDecoderCoreTest.cs" Link="BlastDecoderCoreTest.cs" />
     <Compile Include="..\BlastTest\PublicApiTest.cs" Link="PublicApiTest.cs" />
+    <Compile Include="..\BlastTest\HuffmanTablesTest.cs" Link="HuffmanTablesTest.cs" />
   </ItemGroup>
 
 </Project>

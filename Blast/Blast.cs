@@ -51,8 +51,8 @@ namespace Blast
     {
         public const int MAX_WIN = 4096;
 
-        private const int InputBufferSize = 16384;
-        private const int OutputBufferSize = 32768;
+        private const int InputBufferSize = 65536;
+        private const int OutputBufferSize = 65536;
 
         private readonly Stream _inputStream;
         private readonly Stream _outputStream;
@@ -87,7 +87,8 @@ namespace Blast
             BlastDecoderCore core = BlastDecoderCore.Create(
                 window: windowBuffer,
                 multiStream: _allowConcatenatedStreams,
-                allowMissingEndMarker: _allowMissingEndMarker);
+                allowMissingEndMarker: _allowMissingEndMarker,
+                outputIsScratch: true);
 #if NET
             bool useDbc = _inputFormat == BlastInputFormat.DatasusDbc;
             DbcHeaderReader dbc = useDbc ? DbcHeaderReader.Create() : default;

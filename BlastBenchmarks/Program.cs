@@ -14,6 +14,11 @@ public static class Program
 {
     public static int Main(string[] args)
     {
+        if (args.Length >= 3 && string.Equals(args[0], "--compare-decompress", StringComparison.Ordinal))
+        {
+            return BenchmarkComparison.Run(args[1], args[2], args.Length >= 4 ? args[3] : "Decompression");
+        }
+
 #if !BLAST_NETSTANDARD20
         if (args.Length >= 2 && string.Equals(args[0], "--encode-corpus", StringComparison.Ordinal))
         {

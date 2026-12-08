@@ -284,13 +284,14 @@ namespace BlastTests
 
                 // Decode using HuffmanTables.LengthTable.
                 uint afterFlag = wireBits >> 1;
-                uint entry = HuffmanTables.LengthTable[afterFlag & HuffmanTables.LengthTableMask];
-                int codeLen = (int)(entry & 0x0Fu);
-                int extraBits = (int)((entry >> 4) & 0x0Fu);
-                int baseLen = (int)(entry >> 16);
-                int extra = extraBits == 0 ? 0 : (int)((afterFlag >> codeLen) & ((1u << extraBits) - 1u));
+                uint entry = HuffmanTables.LengthTable[(afterFlag & HuffmanTables.LengthTableMask) << 1];
+                int codeLen = (int)((entry >> HuffmanTables.LengthExtraOffsetShift) & 0x3Fu) - 1;
+                int tokenBits = (int)(entry & 0x3Fu);
+                uint extraMask = (entry >> HuffmanTables.LengthMaskShift) & 0xFFu;
+                int baseLen = (int)(entry >> HuffmanTables.LengthBaseShift);
+                int extra = (int)((afterFlag >> codeLen) & extraMask);
 
-                (1 + codeLen + extraBits).ShouldBe(totalBits);
+                tokenBits.ShouldBe(totalBits);
                 (baseLen + extra).ShouldBe(len);
             }
 
@@ -301,9 +302,10 @@ namespace BlastTests
                 int bitLen = (int)(packed >> 24);
                 uint wireBits = packed & 0x00FFFFFFu;
 
-                ushort entry = HuffmanTables.DistanceTable[wireBits & HuffmanTables.DistanceTableMask];
-                int decodedHigh = entry & 0xFF;
-                int decodedLen = entry >> 8;
+                // Dictionary size 6 (4096 bytes), copies of length 3 or more: six low bits.
+                uint entry = HuffmanTables.DistanceTables[(2 * HuffmanTables.DistanceTableStride) + (int)(wireBits & HuffmanTables.DistanceTableMask)];
+                int decodedLen = (int)((entry >> HuffmanTables.DistanceLowOffsetShift) & 0x3Fu);
+                int decodedHigh = (int)((entry >> HuffmanTables.DistanceBaseShift) - 1) >> 6;
 
                 decodedHigh.ShouldBe(high);
                 decodedLen.ShouldBe(bitLen);
@@ -829,7 +831,7 @@ namespace BlastTests
                     {
                         uint peek = reader.PeekBits(13);
                         ushort entry = HuffmanTables.LiteralDirectTable[peek & HuffmanTables.LiteralDirectMask];
-                        int codeLen = entry >> 8;
+                        int codeLen = (entry & 0xFF) - 1;
                         reader.ConsumeBits(codeLen);
                     }
                     else
@@ -843,10 +845,10 @@ namespace BlastTests
                 else
                 {
                     uint lenPeek = reader.PeekBits(7);
-                    uint lenEntry = HuffmanTables.LengthTable[lenPeek & HuffmanTables.LengthTableMask];
-                    int codeLen = (int)(lenEntry & 0x0Fu);
-                    int extraBits = (int)((lenEntry >> 4) & 0x0Fu);
-                    int baseLen = (int)(lenEntry >> 16);
+                    uint lenEntry = HuffmanTables.LengthTable[(lenPeek & HuffmanTables.LengthTableMask) << 1];
+                    int codeLen = (int)((lenEntry >> HuffmanTables.LengthExtraOffsetShift) & 0x3Fu) - 1;
+                    int extraBits = (int)(lenEntry & 0x3Fu) - 1 - codeLen;
+                    int baseLen = (int)(lenEntry >> HuffmanTables.LengthBaseShift);
                     reader.ConsumeBits(codeLen);
                     int extra = extraBits == 0 ? 0 : reader.ReadBits(extraBits);
                     int length = baseLen + extra;
@@ -859,12 +861,15 @@ namespace BlastTests
                     length.ShouldBeInRange(2, 518);
 
                     uint distPeek = reader.PeekBits(8);
-                    ushort distEntry = HuffmanTables.DistanceTable[distPeek & HuffmanTables.DistanceTableMask];
-                    int high = distEntry & 0xFF;
-                    int highBits = distEntry >> 8;
+                    int lowBits = length == 2 ? 2 : k;
+                    int distTableIndex = ((k - 4) * HuffmanTables.DistanceTableStride)
+                        + (length == 2 ? HuffmanTables.LengthLen2Flag : 0)
+                        + (int)(distPeek & HuffmanTables.DistanceTableMask);
+                    uint distEntry = HuffmanTables.DistanceTables[distTableIndex];
+                    int highBits = (int)((distEntry >> HuffmanTables.DistanceLowOffsetShift) & 0x3Fu);
+                    int high = (int)((distEntry >> HuffmanTables.DistanceBaseShift) - 1) >> lowBits;
                     reader.ConsumeBits(highBits);
 
-                    int lowBits = length == 2 ? 2 : k;
                     int low = reader.ReadBits(lowBits);
                     int distance = ((high << lowBits) | low) + 1;
 
