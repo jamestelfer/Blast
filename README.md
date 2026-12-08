@@ -14,7 +14,7 @@ Install the package from NuGet:
 
 <!-- x-release-please-start-version -->
 ```bash
-dotnet add package Blast --version 2.0.0
+dotnet add package Blast --version 2.0.1
 ```
 <!-- x-release-please-end -->
 

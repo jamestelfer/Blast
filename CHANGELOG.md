@@ -1,5 +1,18 @@
 # Changelog
 
+## [2.0.1](https://github.com/jamestelfer/Blast/compare/v2.0.0...v2.0.1) (2026-12-08)
+
+
+### Bug Fixes
+
+* add net8.0 target to the Blast package ([#50](https://github.com/jamestelfer/Blast/issues/50)) ([906d17d](https://github.com/jamestelfer/Blast/commit/906d17d6c22b467dbbe199cf596e60e922a1619f))
+
+
+### Performance Improvements
+
+* speed up decompression on net10.0 and netstandard2.0 ([#52](https://github.com/jamestelfer/Blast/issues/52)) ([772ba09](https://github.com/jamestelfer/Blast/commit/772ba0924818da28dabd02643fe050d7b87c0ef8))
+* speed up the encoder with byte-identical output ([#53](https://github.com/jamestelfer/Blast/issues/53)) ([015b99e](https://github.com/jamestelfer/Blast/commit/015b99e957c7b53fcfe0b5db73eb76afce665892))
+
 ## [2.0.0](https://github.com/jamestelfer/Blast/compare/v1.0.0...v2.0.0) (2026-12-07)
 
 
