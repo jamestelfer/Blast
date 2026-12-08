@@ -26,11 +26,15 @@ byte-identical to 2.0.0 for every input, so the compression ratio tables in
   non-degenerate case. Neither method regresses on any case.
 - **Output:** byte-identical to the 2.0.0 encoder, including the points at which the
   resumable core pauses on a full output buffer (see [Byte-identity evidence](#byte-identity-evidence)).
-- **Allocation:** `TryCompress` still allocates nothing, and `Compress(span)` still
-  allocates only the returned array. `BlastCompressionStream.Write` allocates **192 B** per
-  compression instead of 184 B, because the encoder state embedded in the stream gains two
-  `int` fields (the position origin and the renormalisation threshold). The cost is paid
-  once per stream and does not grow with input size.
+- **Allocation (measured, steady state):** `TryCompress` measured 0 B per operation, and
+  `Compress(span)` measured only the returned array. `BlastCompressionStream.Write` measured
+  **192 B** per compression instead of 184 B, because the encoder state embedded in the
+  stream gains two `int` fields (the position origin and the renormalisation threshold). The
+  cost is paid once per stream and does not grow with input size. Working buffers come from
+  `ArrayPool<T>.Shared`, so a call that finds no suitable pooled array allocates one; these
+  figures describe the warmed-up benchmark loop.
+- **Memory:** the match tables request 112 KiB, against 80 KiB in 2.0.0 (see
+  [What changed and why](#what-changed-and-why)).
 
 ## `BlastCodec.TryCompress` (full run against full run)
 
@@ -71,9 +75,11 @@ far less than the speed-ups measured here.
 | `real-world-test-log` | 80.62 MB/s | 152.16 MB/s | 1.89x | 82.73 MB/s | 153.00 MB/s | 1.85x |
 | `run-100k.binary-4096` | 116.75 MB/s | 3,191.04 MB/s | 27.33x | 108.28 MB/s | 3,182.45 MB/s | 29.39x |
 
-Allocations per operation in the optimised run: `Compress(span)` allocates the returned
-array only (1,688 B to 318,064 B, identical to 2.0.0); `BlastCompressionStream.Write`
-allocates 192 B on every case.
+Allocations per operation in the optimised run: `Compress(span)` measured the returned
+array only (616 B on `run-100k.binary-4096` up to 318,064 B on `lorem-large.binary-4096`).
+These figures agree with the 2.0.0 figures in `encoder.md` to within 5 B per case; the
+compressed sizes are identical, so the difference is BenchmarkDotNet's allocation
+measurement granularity. `BlastCompressionStream.Write` measured 192 B on every case.
 
 ## What changed and why
 
@@ -93,8 +99,13 @@ and therefore the output, are unchanged.
   of the 4,096-byte window and is indexed by position modulo the window. Positions are
   renormalised by a multiple of 65,536 once they pass 2^30. This keeps chain slots and
   pair-table low bits valid, and invalidates only positions that have left the window.
-- **Smaller tables:** the match tables shrink from 192 KiB to 112 KiB, which eases pressure
-  on the Cortex-A76's 64 KiB L1 data cache.
+- **Table sizes:** 2.0.0 requests 80 KiB of match tables (a 4,096-entry head table and a
+  16,384-entry chain, both `int`). The optimised encoder requests 112 KiB: 48 KiB of `int`
+  for an 8,192-entry three-byte head table plus a 4,096-entry chain, and a 64 KiB byte pair
+  table. `ArrayPool<int>.Shared` rounds the `int` request up to 64 KiB, so the rented arrays
+  occupy 128 KiB before headers, 48 KiB more than 2.0.0. An intermediate version of this
+  work used a 16-bit pair table and an 8,192-entry chain (192 KiB); storing only the low
+  8 bits of each pair position and sizing the chain to the window halved the pair table.
 - **Lazy insertion:** positions enter the tables only when a search needs them, and only
   inside the window, so runs covered by long copies cost little.
 - **Early exits:** a full-length (518-byte) match at distance 1 ends the search at once,
