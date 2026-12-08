@@ -185,7 +185,7 @@ namespace BlastTests
         [MemberData(nameof(CorpusCases))]
         public void corpus_originals_match_legacy_encoder(string relativePath)
         {
-            byte[] data = File.ReadAllBytes(Path.Combine(FindCorpusDirectory(), relativePath));
+            byte[] data = File.ReadAllBytes(Path.Combine(BlastTest.GetCorpusDirectory(), relativePath));
             var rng = new Random(relativePath.Length);
             foreach (var (mode, dictSize) in AllCombinations)
             {
@@ -631,23 +631,6 @@ namespace BlastTests
             }
 
             return data;
-        }
-
-        private static string FindCorpusDirectory()
-        {
-            var dir = new DirectoryInfo(AppContext.BaseDirectory);
-            while (dir is not null)
-            {
-                string candidate = Path.Combine(dir.FullName, "BlastTest", "test-data");
-                if (File.Exists(Path.Combine(candidate, "manifest.json")))
-                {
-                    return candidate;
-                }
-
-                dir = dir.Parent;
-            }
-
-            throw new DirectoryNotFoundException("Could not locate BlastTest/test-data/manifest.json.");
         }
     }
 }

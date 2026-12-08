@@ -591,7 +591,7 @@ namespace Blast
                     // bits pending. A symbol adds at most 30 bits, so the accumulator never overflows.
                     if (bitCount >= 32)
                     {
-                        Unsafe.WriteUnaligned(ref Unsafe.Add(ref outRef, outPos), (uint)bitBuffer);
+                        WriteUInt32LittleEndian(ref Unsafe.Add(ref outRef, outPos), (uint)bitBuffer);
                         outPos += 4;
                         bitBuffer >>= 32;
                         bitCount -= 32;
@@ -725,7 +725,7 @@ namespace Blast
                     bool possible = bestLen >= 3
                         ? Unsafe.ReadUnaligned<uint>(ref Unsafe.Add(ref buf, c + bestLen - 3)) ==
                           Unsafe.ReadUnaligned<uint>(ref Unsafe.Add(ref buf, q + bestLen - 3))
-                        : (Unsafe.ReadUnaligned<uint>(ref Unsafe.Add(ref buf, c)) & 0x00FFFFFFu) == q3;
+                        : (ReadUInt32LittleEndian(ref Unsafe.Add(ref buf, c)) & 0x00FFFFFFu) == q3;
 
                     if (possible)
                     {
@@ -768,7 +768,7 @@ namespace Blast
             uint pair = b0 | ((uint)Unsafe.Add(ref buf, q + 1) << 8);
             int dist = ((qAbs - Unsafe.Add(ref pairs, (int)pair) - 1) & 0xFF) + 1;
             if (dist <= qAbs &&
-                Unsafe.ReadUnaligned<ushort>(ref Unsafe.Add(ref buf, q - dist)) == (ushort)pair)
+                ReadUInt16LittleEndian(ref Unsafe.Add(ref buf, q - dist)) == (ushort)pair)
             {
                 return PackMatch(2, dist);
             }
@@ -804,6 +804,38 @@ namespace Blast
             }
         }
 
+        // Byte-order-explicit unaligned access. The wire format and the match finder's packed
+        // byte comparisons assume little-endian order; on little-endian hosts the JIT removes the
+        // reversal, so these compile to a single load or store.
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private static ushort ReadUInt16LittleEndian(ref byte source)
+        {
+            ushort value = Unsafe.ReadUnaligned<ushort>(ref source);
+            return BitConverter.IsLittleEndian ? value : BinaryPrimitives.ReverseEndianness(value);
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private static uint ReadUInt32LittleEndian(ref byte source)
+        {
+            uint value = Unsafe.ReadUnaligned<uint>(ref source);
+            return BitConverter.IsLittleEndian ? value : BinaryPrimitives.ReverseEndianness(value);
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private static ulong ReadUInt64LittleEndian(ref byte source)
+        {
+            ulong value = Unsafe.ReadUnaligned<ulong>(ref source);
+            return BitConverter.IsLittleEndian ? value : BinaryPrimitives.ReverseEndianness(value);
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private static void WriteUInt32LittleEndian(ref byte destination, uint value)
+        {
+            Unsafe.WriteUnaligned(
+                ref destination,
+                BitConverter.IsLittleEndian ? value : BinaryPrimitives.ReverseEndianness(value));
+        }
+
         /// <summary>
         /// Measures matching bytes between <paramref name="srcPos"/> and <paramref name="curPos"/>
         /// up to <paramref name="maxLen"/>, supporting overlapping forward copies naturally because
@@ -817,8 +849,8 @@ namespace Blast
             // Compare 8 bytes at a time when possible.
             while (len + 8 <= maxLen)
             {
-                ulong a = Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref bufRef, srcPos + len));
-                ulong b = Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref bufRef, curPos + len));
+                ulong a = ReadUInt64LittleEndian(ref Unsafe.Add(ref bufRef, srcPos + len));
+                ulong b = ReadUInt64LittleEndian(ref Unsafe.Add(ref bufRef, curPos + len));
                 ulong diff = a ^ b;
                 if (diff != 0)
                 {
