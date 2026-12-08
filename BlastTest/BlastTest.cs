@@ -296,7 +296,7 @@ namespace BlastTests
             return output.ToArray();
         }
 
-        private static string GetCorpusDirectory()
+        internal static string GetCorpusDirectory()
         {
             var assemblyDir = Path.GetDirectoryName(Assembly.GetExecutingAssembly().Location)
                 ?? throw new InvalidOperationException("Unable to determine test assembly location.");

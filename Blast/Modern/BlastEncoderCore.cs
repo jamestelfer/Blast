@@ -32,6 +32,15 @@ namespace Blast
     /// Ladislav Zezula (StormLib, MIT licence). This implementation was written without reference
     /// to that code and contains no StormLib code: see <c>LICENSE.md</c>.
     /// </para>
+    /// <para>
+    /// Match selection contract (relied on by the differential tests): for a position <c>q</c>
+    /// with <c>n</c> bytes buffered, let <c>S</c> be every earlier position <c>c</c> in
+    /// <c>[max(0, q - dictSize), q)</c> whose two bytes equal those at <c>q</c>, and let
+    /// <c>L(c)</c> be the common prefix length capped at <c>min(518, n - q)</c>. With
+    /// <c>M = max L</c>, the match is <c>(M, q - c)</c> for the nearest <c>c</c> with
+    /// <c>L(c) = M</c> when <c>M &gt;= 3</c>; <c>(2, q - max S)</c> when <c>M = 2</c> and that
+    /// distance is at most 256; otherwise no match.
+    /// </para>
     /// </remarks>
     internal struct BlastEncoderCore
     {
@@ -40,26 +49,34 @@ namespace Blast
         private const int LookaheadMargin = HuffmanEncodeTables.MaxCopyLength + 2; // 520 bytes
         private const int BufferCapacity = MaxDictSize + BlockSize + LookaheadMargin; // 8,712 bytes
 
-        private const int HashBits = 12;
-        private const int HashSize = 1 << HashBits;
-        private const int HashMask = HashSize - 1;
-        private const int ChainCapacity = 16384; // power of two > BufferCapacity, avoiding index collisions within the active buffer
-        private const int ChainMask = ChainCapacity - 1;
+        // 3-byte hash chain: heads indexed by hash, links indexed by absolute position modulo
+        // ChainSize. Positions are inserted only up to the current position and links are read
+        // only inside the window of at most ChainSize bytes, so a link read for a position was
+        // written when that position was inserted and not yet overwritten.
+        private const int Hash3Bits = 13;
+        private const int Hash3Size = 1 << Hash3Bits;
+        private const int ChainSize = MaxDictSize;
+        private const int ChainMask = ChainSize - 1;
+        private const int TableSize = Hash3Size + ChainSize;
 
-        // Maximum hash-chain candidates inspected per position.
-        // The sliding window is at most 4,096 bytes, so allowing up to 4,096 steps
-        // avoids prematurely truncating long chains of repeated pairs (such as spaces
-        // in fixed-width DBF records) while remaining O(window) in the worst case.
-        private const int MaxChainLength = 4096;
+        // Low 8 bits of the most recent absolute position of every exact byte pair. Only
+        // distances 1..256 are ever accepted, and those are recovered exactly from 8 bits.
+        private const int PairTableSize = 1 << 16;
+
+        // Absolute positions are renormalised by a multiple of 65,536 once the buffer origin
+        // passes this value, so they never overflow and chain slots and pair-table low bits stay
+        // consistent.
+        private const int DefaultRenormaliseThreshold = 1 << 30;
 
         // Minimum copy length emitted immediately without one-byte lazy lookahead
         // (docs/blast-protocol.md "Match selection").
         private const int ImmediateMatchLength = 8;
 
-        // Minimum copy length that stops searching further in the hash chain.
-        private const int NiceMatchLength = 518;
-
         private const int InvalidPosition = -1;
+
+        // Output room below which the encoder falls back to draining after every symbol so that
+        // DestinationTooSmall pauses happen at exactly the same points as an eager drain.
+        private const int LazyFlushRoom = 16;
 
         private enum EncoderPhase : byte
         {
@@ -74,17 +91,19 @@ namespace Blast
         private byte _dictBits;
         private int _dictSize;
 
-        // Sliding input + history buffer and 2-byte hash chain tables (rented lazily).
+        // Sliding input + history buffer and match-finder tables (rented lazily).
         // _buf[0.._bufEnd) holds history [0.._pos) followed by unencoded lookahead [_pos.._bufEnd).
-        // _buf[0.._pos) contains only previously emitted bytes, so candidate >= 0 guarantees
-        // copy distances never refer before the start of output.
+        // _buf[i] is the byte at absolute stream position _base + i; the tables hold absolute
+        // positions, so sliding the buffer needs no table rebasing.
         private byte[]? _buf;
-        private int[]? _head;
-        private int[]? _prev;
+        private int[]? _tables;
+        private byte[]? _pairs;
         private int _pos;
         private int _bufEnd;
+        private int _base;
+        private int _renormaliseThreshold;
 
-        // Index in _buf up to which pairs have already been inserted into the hash chain.
+        // Absolute position up to which positions have been inserted into the match tables.
         private int _hashedUpTo;
 
         // LSB-first 64-bit bit accumulator.
@@ -110,6 +129,18 @@ namespace Blast
         /// </summary>
         public static BlastEncoderCore Create(BlastLiteralMode literalMode, BlastDictionarySize dictionarySize)
         {
+            return Create(literalMode, dictionarySize, DefaultRenormaliseThreshold);
+        }
+
+        /// <summary>
+        /// Creates a new encoder core with a custom position renormalisation threshold, so tests
+        /// can exercise renormalisation without multi-gigabyte inputs.
+        /// </summary>
+        internal static BlastEncoderCore Create(
+            BlastLiteralMode literalMode,
+            BlastDictionarySize dictionarySize,
+            int renormaliseThreshold)
+        {
             byte mode = literalMode == BlastLiteralMode.Ascii ? (byte)1 : (byte)0;
             byte dictBits = dictionarySize switch
             {
@@ -123,6 +154,7 @@ namespace Blast
             core._literalMode = mode;
             core._dictBits = dictBits;
             core._dictSize = 64 << dictBits;
+            core._renormaliseThreshold = renormaliseThreshold;
             return core;
         }
 
@@ -139,18 +171,18 @@ namespace Blast
                 ArrayPool<byte>.Shared.Return(buf, clearArray: false);
             }
 
-            int[]? head = _head;
-            if (head is not null)
+            int[]? tables = _tables;
+            if (tables is not null)
             {
-                _head = null;
-                ArrayPool<int>.Shared.Return(head, clearArray: false);
+                _tables = null;
+                ArrayPool<int>.Shared.Return(tables, clearArray: false);
             }
 
-            int[]? prev = _prev;
-            if (prev is not null)
+            byte[]? pairs = _pairs;
+            if (pairs is not null)
             {
-                _prev = null;
-                ArrayPool<int>.Shared.Return(prev, clearArray: false);
+                _pairs = null;
+                ArrayPool<byte>.Shared.Return(pairs, clearArray: false);
             }
         }
 
@@ -344,20 +376,24 @@ namespace Blast
         private void EnsureBuffers()
         {
             _buf = ArrayPool<byte>.Shared.Rent(BufferCapacity);
-            _head = ArrayPool<int>.Shared.Rent(HashSize);
-            _prev = ArrayPool<int>.Shared.Rent(ChainCapacity);
+            _tables = ArrayPool<int>.Shared.Rent(TableSize);
 
-            _head.AsSpan(0, HashSize).Fill(InvalidPosition);
-            _prev.AsSpan(0, ChainCapacity).Fill(InvalidPosition);
+            // The pair table needs no initialisation: every entry read is validated against the
+            // buffered bytes, and an entry can only validate if it was written by this stream.
+            _pairs = ArrayPool<byte>.Shared.Rent(PairTableSize);
+
+            // Chain links need no initialisation either: a link is only read for a position
+            // inside the window, and every such position has been inserted.
+            _tables.AsSpan(0, Hash3Size).Fill(InvalidPosition);
             _pos = 0;
             _bufEnd = 0;
+            _base = 0;
             _hashedUpTo = 0;
         }
 
         /// <summary>
         /// Slides the buffer left when the write cursor approaches capacity, retaining the most
-        /// recent <c>_dictSize</c> history bytes plus all unencoded lookahead bytes, and rebasing
-        /// hash-chain indices accordingly.
+        /// recent <c>_dictSize</c> history bytes plus all unencoded lookahead bytes.
         /// </summary>
         private void SlideIfNeeded()
         {
@@ -376,10 +412,9 @@ namespace Blast
             int remaining = _bufEnd - shift;
             Buffer.BlockCopy(buf, shift, buf, 0, remaining);
 
-            int oldHashedUpTo = _hashedUpTo;
             _pos -= shift;
             _bufEnd -= shift;
-            _hashedUpTo = Math.Max(0, _hashedUpTo - shift);
+            _base += shift;
             if (_havePendingMatch)
             {
                 _pendingMatchPos -= shift;
@@ -389,325 +424,416 @@ namespace Blast
                 }
             }
 
-            // Rebase hash heads and chain links: because ChainCapacity > BufferCapacity,
-            // prev[p] corresponds directly to buffer index p without modulo aliasing, so
-            // shifting prev[shift..oldHashedUpTo) down to prev[0..newHashedUpTo) preserves
-            // every live chain link exactly.
-            int[] head = _head!;
-            for (int i = 0; i < HashSize; i++)
+            if (_base >= _renormaliseThreshold)
             {
-                int h = head[i];
-                head[i] = h >= shift ? h - shift : InvalidPosition;
+                Renormalise();
+            }
+        }
+
+        /// <summary>
+        /// Subtracts a multiple of 65,536 from every stored absolute position. The multiple keeps
+        /// chain slot indices and pair-table low bits unchanged; positions before the new origin
+        /// lie outside the window and become invalid.
+        /// </summary>
+        private void Renormalise()
+        {
+            int delta = _base & ~0xFFFF;
+            if (delta == 0)
+            {
+                return;
             }
 
-            int[] prev = _prev!;
-            int newHashedUpTo = _hashedUpTo;
-            for (int i = 0; i < newHashedUpTo; i++)
-            {
-                int p = prev[i + shift];
-                prev[i] = p >= shift ? p - shift : InvalidPosition;
-            }
+            _base -= delta;
+            _hashedUpTo = _hashedUpTo >= delta ? _hashedUpTo - delta : 0;
 
-            if (oldHashedUpTo > newHashedUpTo)
+            int[] tables = _tables!;
+            for (int i = 0; i < TableSize; i++)
             {
-                prev.AsSpan(newHashedUpTo, oldHashedUpTo - newHashedUpTo).Fill(InvalidPosition);
+                int p = tables[i];
+                tables[i] = p >= delta ? p - delta : InvalidPosition;
             }
         }
 
         /// <summary>
         /// Encodes symbols from <c>_buf[_pos..stopLimit)</c>, pausing cleanly with
-        /// <see cref="OperationStatus.DestinationTooSmall"/> when fewer than 4 bytes of output
-        /// remain (a single worst-case token is 30 bits plus up to 7 residual bits = 5 bytes;
-        /// draining after each symbol keeps the accumulator &lt; 8 bits, so 5 bytes guarantees
-        /// space for any complete symbol).
+        /// <see cref="OperationStatus.DestinationTooSmall"/> at exactly the points where draining
+        /// whole bytes after every symbol would fill the output.
         /// </summary>
-        private OperationStatus EncodeBuffered(Span<byte> output, ref int outPos, int stopLimit)
+        private OperationStatus EncodeBuffered(Span<byte> output, ref int outPosRef, int stopLimit)
         {
-            byte[] buf = _buf!;
-            int[] head = _head!;
-            int[] prev = _prev!;
+            ref byte buf = ref MemoryMarshal.GetArrayDataReference(_buf!);
+            ref int head3 = ref MemoryMarshal.GetArrayDataReference(_tables!);
+            ref int chain = ref Unsafe.Add(ref head3, Hash3Size);
+            ref byte pairs = ref MemoryMarshal.GetArrayDataReference(_pairs!);
+            ref byte outRef = ref MemoryMarshal.GetReference(output);
+            int outLen = output.Length;
+
             int dictSize = _dictSize;
             int dictBits = _dictBits;
             bool asciiMode = _literalMode != 0;
-            int outLen = output.Length;
 
-            // Pre-fetch static tables into local references to avoid repeated static field loads.
-            uint[] asciiTokens = HuffmanEncodeTables.AsciiLiteralTokens;
-            uint[] copyLenTokens = HuffmanEncodeTables.CopyLengthTokens;
-            uint[] distHighCodes = HuffmanEncodeTables.DistanceHighCodes;
+            int outPos = outPosRef;
+            int pos = _pos;
+            int bufEnd = _bufEnd;
+            int baseAbs = _base;
+            int hashedUpTo = _hashedUpTo;
+            ulong bitBuffer = _bitBuffer;
+            int bitCount = _bitCount;
+
+            ref uint asciiTokens = ref MemoryMarshal.GetArrayDataReference(HuffmanEncodeTables.AsciiLiteralTokens);
+            ref uint copyLenTokens = ref MemoryMarshal.GetArrayDataReference(HuffmanEncodeTables.CopyLengthTokens);
+            ref uint distHighCodes = ref MemoryMarshal.GetArrayDataReference(HuffmanEncodeTables.DistanceHighCodes);
 
             // Pending lazy match cached when looking one byte ahead to avoid searching the same
             // position twice. Restored from fields so DestinationTooSmall pauses preserve it.
-            bool haveNextMatch = _havePendingMatch && _pendingMatchPos == _pos;
-            int nextMatchLen = _pendingMatchLen;
-            int nextMatchDist = _pendingMatchDist;
+            bool haveNextMatch = _havePendingMatch && _pendingMatchPos == pos;
+            int nextMatch = PackMatch(_pendingMatchLen, _pendingMatchDist);
             _havePendingMatch = false;
 
-            while (_pos < stopLimit)
+            OperationStatus status = OperationStatus.Done;
+
+            while (pos < stopLimit)
             {
-                // _bitBuffer holds 64 bits and a single worst-case copy token is 30 bits.
-                // Drain whole bytes first; if output has no room and _bitCount > 34, pause
-                // so WriteBits can never overflow _bitBuffer.
-                if (outLen - outPos < 5)
+                bool eager = outLen - outPos < LazyFlushRoom;
+                if (eager)
                 {
-                    DrainBitBuffer(output, ref outPos);
-                    if (_bitCount > 34 || (outLen - outPos == 0 && _bitCount >= 8))
+                    // Near the end of the output, reproduce the per-symbol drain exactly so that
+                    // pauses (and therefore pass boundaries on resumption) are unchanged.
+                    DrainBits(ref outRef, outLen, ref outPos, ref bitBuffer, ref bitCount);
+                    if (outLen - outPos == 0 && bitCount >= 8)
                     {
-                        SavePendingMatch(haveNextMatch, nextMatchLen, nextMatchDist);
-                        return OperationStatus.DestinationTooSmall;
+                        status = OperationStatus.DestinationTooSmall;
+                        break;
                     }
                 }
 
-                int pos = _pos;
-                int avail = _bufEnd - pos;
-
                 // Find best match at pos (reusing cached lazy lookahead if valid).
-                int matchLen;
-                int matchDist;
+                int match;
                 if (haveNextMatch)
                 {
-                    matchLen = nextMatchLen;
-                    matchDist = nextMatchDist;
+                    match = nextMatch;
                     haveNextMatch = false;
                 }
                 else
                 {
-                    InsertPairIfNeeded(buf, head, prev, pos);
-                    FindBestMatch(buf, prev, pos, avail, dictSize, out matchLen, out matchDist);
+                    match = FindMatch(
+                        ref buf, pos, bufEnd, baseAbs, dictSize, 0, ref hashedUpTo, ref head3, ref chain, ref pairs);
                 }
 
-                // Match selection heuristics from docs/blast-protocol.md ("Match selection"):
-                // 1. Discard length-2 match at distance > 256 (cannot be encoded; already filtered
-                //    in FindBestMatch, double-checked here).
-                // 2. Also ensure a length-2 match actually saves bits compared to two literals
-                //    in the current mode (especially in ASCII mode where common pairs like "e "
-                //    cost 10-12 bits as literals vs 10-16 bits as a length-2 copy).
-                bool useMatch = matchLen >= 2 && IsMatchWorthEmitting(
-                    buf, pos, matchLen, matchDist, asciiMode, dictBits, asciiTokens, copyLenTokens, distHighCodes);
+                int matchLen = match >> 16;
+                int matchDist = match & 0xFFFF;
+
+                // Every match returned is encodable; in binary mode every encodable copy of
+                // length 2..4 costs fewer bits than its literals, so only ASCII mode needs the
+                // exact bit-cost comparison (docs/blast-protocol.md "Match selection").
+                bool useMatch = matchLen >= 2 && (!asciiMode || IsMatchWorthEmitting(
+                    ref buf, pos, matchLen, matchDist, dictBits, ref asciiTokens, ref copyLenTokens, ref distHighCodes));
 
                 if (useMatch && matchLen < ImmediateMatchLength && pos + 1 < stopLimit)
                 {
-                    // Lazy one-byte lookahead: inspect the match at pos + 1.
-                    int nextPos = pos + 1;
-                    InsertPairIfNeeded(buf, head, prev, nextPos);
-                    FindBestMatch(buf, prev, nextPos, _bufEnd - nextPos, dictSize, out nextMatchLen, out nextMatchDist);
+                    // Lazy one-byte lookahead: defer only if the match at pos + 1 is longer by
+                    // >= 2, or by 1 when the current distance exceeds 128, so search pos + 1 only
+                    // for matches longer than that threshold.
+                    int threshold = matchLen + (matchDist > 128 ? 0 : 1);
+                    int next = FindMatch(
+                        ref buf, pos + 1, bufEnd, baseAbs, dictSize, threshold, ref hashedUpTo, ref head3, ref chain, ref pairs);
 
-                    bool nextUsable = nextMatchLen >= 2 && IsMatchWorthEmitting(
-                        buf, nextPos, nextMatchLen, nextMatchDist, asciiMode, dictBits, asciiTokens, copyLenTokens, distHighCodes);
-
-                    // Spec heuristic: defer to nextPos if next match is longer by >= 2, or
-                    // longer by 1 when current match distance exceeds 128.
-                    if (nextUsable && (nextMatchLen >= matchLen + 2 || (nextMatchLen == matchLen + 1 && matchDist > 128)))
+                    if (next != 0 && (!asciiMode || IsMatchWorthEmitting(
+                        ref buf, pos + 1, next >> 16, next & 0xFFFF, dictBits, ref asciiTokens, ref copyLenTokens, ref distHighCodes)))
                     {
+                        nextMatch = next;
                         haveNextMatch = true;
                         useMatch = false;
-                    }
-                    else
-                    {
-                        haveNextMatch = false;
                     }
                 }
 
                 if (useMatch)
                 {
-                    // Emit copy token.
-                    EmitCopy(matchLen, matchDist, dictBits, copyLenTokens, distHighCodes);
+                    // Length token: flag bit 1 + length prefix code + extra bits (3..16 bits).
+                    uint lenTok = Unsafe.Add(ref copyLenTokens, matchLen);
+                    bitBuffer |= (ulong)(lenTok & 0x00FFFFFFu) << bitCount;
+                    bitCount += (int)(lenTok >> 24);
 
-                    // Insert skipped positions inside the copy into the hash chain so future
-                    // matches can reference substrings starting inside this copy.
-                    int endPos = pos + matchLen;
-                    for (int p = pos + 1; p < endPos; p++)
-                    {
-                        if (p + 1 < _bufEnd)
-                        {
-                            InsertPairIfNeeded(buf, head, prev, p);
-                        }
-                    }
+                    // Distance token: high prefix code (2..8 bits) + low plain integer
+                    // (2 bits for length 2, k bits for length >= 3).
+                    int lowBits = matchLen == 2 ? 2 : dictBits;
+                    int distMinus1 = matchDist - 1;
+                    uint distTok = Unsafe.Add(ref distHighCodes, distMinus1 >> lowBits);
+                    int highLen = (int)(distTok >> 24);
+                    uint low = (uint)(distMinus1 & ((1 << lowBits) - 1));
+                    bitBuffer |= (ulong)((distTok & 0x00FFFFFFu) | (low << highLen)) << bitCount;
+                    bitCount += highLen + lowBits;
 
-                    _pos = endPos;
-                    haveNextMatch = false;
+                    pos += matchLen;
                 }
                 else
                 {
-                    // Emit literal token.
-                    byte literal = buf[pos];
+                    uint literal = Unsafe.Add(ref buf, pos);
                     if (asciiMode)
                     {
-                        uint tok = asciiTokens[literal];
-                        WriteBits(tok & 0x00FFFFFFu, (int)(tok >> 24));
+                        uint tok = Unsafe.Add(ref asciiTokens, (int)literal);
+                        bitBuffer |= (ulong)(tok & 0x00FFFFFFu) << bitCount;
+                        bitCount += (int)(tok >> 24);
                     }
                     else
                     {
                         // Flag bit 0 at bit 0, followed by 8-bit plain literal in bits 1..8.
-                        WriteBits((uint)literal << 1, 9);
+                        bitBuffer |= (ulong)(literal << 1) << bitCount;
+                        bitCount += 9;
                     }
 
-                    _pos = pos + 1;
+                    pos++;
                 }
 
-                // Flush full bytes from the 64-bit accumulator to output.
-                if (!TryDrainBitBuffer(output, ref outPos))
+                if (!eager)
                 {
-                    // Destination filled before draining all bytes of the emitted token;
-                    // _pos has already advanced and the remaining bits stay safely in _bitBuffer
-                    // to be drained on the next Encode call.
-                    SavePendingMatch(haveNextMatch, nextMatchLen, nextMatchDist);
-                    return OperationStatus.DestinationTooSmall;
+                    // At least 16 bytes of room: flush 32 bits at a time and leave fewer than 32
+                    // bits pending. A symbol adds at most 30 bits, so the accumulator never overflows.
+                    if (bitCount >= 32)
+                    {
+                        WriteUInt32LittleEndian(ref Unsafe.Add(ref outRef, outPos), (uint)bitBuffer);
+                        outPos += 4;
+                        bitBuffer >>= 32;
+                        bitCount -= 32;
+                    }
+                }
+                else
+                {
+                    DrainBits(ref outRef, outLen, ref outPos, ref bitBuffer, ref bitCount);
+                    if (bitCount >= 8)
+                    {
+                        // Destination filled before draining all bytes of the emitted token;
+                        // pos has already advanced and the remaining bits stay safely in the
+                        // accumulator to be drained on the next Encode call.
+                        status = OperationStatus.DestinationTooSmall;
+                        break;
+                    }
                 }
             }
 
-            SavePendingMatch(haveNextMatch, nextMatchLen, nextMatchDist);
-            return OperationStatus.Done;
-        }
+            if (status == OperationStatus.Done)
+            {
+                // Leave the same state as an eager drain: fewer than 8 bits pending. The last
+                // lazy iteration left at least 12 bytes of room for at most 3 pending bytes.
+                DrainBits(ref outRef, outLen, ref outPos, ref bitBuffer, ref bitCount);
+            }
 
-        [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        private void SavePendingMatch(bool haveNextMatch, int nextMatchLen, int nextMatchDist)
-        {
+            _pos = pos;
+            _hashedUpTo = hashedUpTo;
+            _bitBuffer = bitBuffer;
+            _bitCount = bitCount;
+            outPosRef = outPos;
+
             if (haveNextMatch)
             {
                 _havePendingMatch = true;
-                _pendingMatchPos = _pos;
-                _pendingMatchLen = nextMatchLen;
-                _pendingMatchDist = nextMatchDist;
+                _pendingMatchPos = pos;
+                _pendingMatchLen = nextMatch >> 16;
+                _pendingMatchDist = nextMatch & 0xFFFF;
             }
+
+            return status;
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        private void InsertPairIfNeeded(byte[] buf, int[] head, int[] prev, int pos)
-        {
-            if (pos < _hashedUpTo || pos + 1 >= _bufEnd)
-            {
-                return;
-            }
+        private static int PackMatch(int length, int distance) => (length << 16) | distance;
 
-            // Fill any gap between _hashedUpTo and pos inclusive.
-            for (int p = _hashedUpTo; p <= pos; p++)
-            {
-                int h = HashPair(buf[p], buf[p + 1]);
-                prev[p & ChainMask] = head[h];
-                head[h] = p;
-            }
-
-            _hashedUpTo = pos + 1;
-        }
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private static uint Hash3(uint threeBytes) => (threeBytes * 0x9E3779B1u) >> (32 - Hash3Bits);
 
         /// <summary>
-        /// Searches the 2-byte hash chain for the longest valid match starting at
-        /// <paramref name="pos"/>, preferring the smallest distance on equal length.
-        /// Enforces all distance and length constraints from <c>docs/blast-protocol.md</c>.
+        /// Returns the best match at buffer index <paramref name="q"/> packed as
+        /// <c>(length &lt;&lt; 16) | distance</c>, or 0 when there is none, following the match
+        /// selection contract in the type remarks. With a non-zero <paramref name="threshold"/>,
+        /// returns the best match only if its length exceeds the threshold, and 0 otherwise.
+        /// Inserts every window position before <paramref name="q"/> into the tables first.
         /// </summary>
-        private static void FindBestMatch(
-            byte[] buf,
-            int[] prev,
-            int pos,
-            int avail,
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal static int FindMatch(
+            ref byte buf,
+            int q,
+            int bufEnd,
+            int baseAbs,
             int dictSize,
-            out int bestLen,
-            out int bestDist)
+            int threshold,
+            ref int hashedUpTo,
+            ref int head3,
+            ref int chain,
+            ref byte pairs)
         {
-            bestLen = 0;
-            bestDist = 0;
-
-            if (avail < HuffmanEncodeTables.MinCopyLength || pos == 0)
+            int avail = bufEnd - q;
+            int qAbs = q + baseAbs;
+            if (avail < HuffmanEncodeTables.MinCopyLength || qAbs == 0)
             {
-                return;
+                return 0;
             }
 
-            int maxLen = avail < HuffmanEncodeTables.MaxCopyLength
-                ? avail
-                : HuffmanEncodeTables.MaxCopyLength;
+            int maxLen = avail < HuffmanEncodeTables.MaxCopyLength ? avail : HuffmanEncodeTables.MaxCopyLength;
+            if (maxLen <= threshold)
+            {
+                return 0;
+            }
 
-            // History before start of stream does not exist; pos is already capped by available
-            // bytes in _buf, and _buf[0..pos) only contains real previously emitted bytes.
-            int minCandidate = pos - dictSize;
+            int bestLen = threshold;
+            int bestDist = 0;
+
+            // Run-length repetition at distance 1: the nearest possible candidate, so a full
+            // length match is final without touching the tables.
+            byte b0 = Unsafe.Add(ref buf, q);
+            if (Unsafe.Add(ref buf, q - 1) == b0)
+            {
+                int rleLen = MeasureMatchLength(ref buf, q - 1, q, maxLen);
+                if (rleLen >= 2 && rleLen > bestLen)
+                {
+                    if (rleLen == maxLen)
+                    {
+                        return PackMatch(rleLen, 1);
+                    }
+
+                    bestLen = rleLen;
+                    bestDist = 1;
+                }
+            }
+
+            int minCandidate = qAbs - dictSize;
+
+            // Deferred insertion of every position in [max(hashedUpTo, q - dictSize), q).
+            int start = hashedUpTo > minCandidate ? hashedUpTo : minCandidate;
+            if (start < qAbs)
+            {
+                InsertRange(ref buf, start, qAbs, baseAbs, ref head3, ref chain, ref pairs);
+                hashedUpTo = qAbs;
+            }
+
             if (minCandidate < 0)
             {
                 minCandidate = 0;
             }
 
-            byte b0 = buf[pos];
-            byte b1 = buf[pos + 1];
-
-            // Note: pos was just inserted at head[h], so the first earlier candidate is prev[pos & ChainMask].
-            int candidate = prev[pos & ChainMask];
-            int chainBudget = MaxChainLength;
-
-            ref byte bufRef = ref MemoryMarshal.GetArrayDataReference(buf);
-
-            // Fast check for run-length repetition at distance 1 (common in zero/constant runs).
-            if (b0 == Unsafe.Add(ref bufRef, pos - 1))
+            if (maxLen >= 3)
             {
-                int rleLen = MeasureMatchLength(ref bufRef, pos - 1, pos, maxLen);
-                if (rleLen >= 2)
+                uint q3 = b0 | ((uint)Unsafe.Add(ref buf, q + 1) << 8) | ((uint)Unsafe.Add(ref buf, q + 2) << 16);
+                int candidate = Unsafe.Add(ref head3, (int)Hash3(q3));
+
+                while (candidate >= minCandidate)
                 {
-                    bestLen = rleLen;
-                    bestDist = 1;
-                    if (bestLen == maxLen)
+                    int c = candidate - baseAbs;
+
+                    // Quick rejection: a candidate can only beat bestLen if the 4 bytes ending at
+                    // offset bestLen match; below length 3, require the full 3-byte prefix.
+                    // Every read stays below q + maxLen <= bufEnd.
+                    bool possible = bestLen >= 3
+                        ? Unsafe.ReadUnaligned<uint>(ref Unsafe.Add(ref buf, c + bestLen - 3)) ==
+                          Unsafe.ReadUnaligned<uint>(ref Unsafe.Add(ref buf, q + bestLen - 3))
+                        : (ReadUInt32LittleEndian(ref Unsafe.Add(ref buf, c)) & 0x00FFFFFFu) == q3;
+
+                    if (possible)
                     {
-                        return;
-                    }
-                }
-            }
-
-            byte bestEndByte = bestLen > 0 ? Unsafe.Add(ref bufRef, pos + bestLen) : b1;
-
-            while (candidate >= minCandidate && chainBudget-- > 0)
-            {
-                int dist = pos - candidate;
-
-                // Quick rejection: compare the byte at bestLen first (or the pair bytes when bestLen == 0)
-                // before doing a full match comparison.
-                if (bestLen >= 2)
-                {
-                    if (Unsafe.Add(ref bufRef, candidate + bestLen) == bestEndByte &&
-                        Unsafe.Add(ref bufRef, candidate) == b0 &&
-                        Unsafe.Add(ref bufRef, candidate + 1) == b1)
-                    {
-                        int len = MeasureMatchLength(ref bufRef, candidate, pos, maxLen);
+                        int len = MeasureMatchLength(ref buf, c, q, maxLen);
                         if (len > bestLen)
                         {
                             bestLen = len;
-                            bestDist = dist;
-                            if (bestLen >= maxLen || bestLen >= NiceMatchLength)
+                            bestDist = qAbs - candidate;
+                            if (len == maxLen)
                             {
-                                return;
+                                break;
                             }
-
-                            bestEndByte = Unsafe.Add(ref bufRef, pos + bestLen);
                         }
                     }
+
+                    candidate = Unsafe.Add(ref chain, candidate & ChainMask);
                 }
-                else
+
+                if (bestLen >= 3)
                 {
-                    if (Unsafe.Add(ref bufRef, candidate) == b0 &&
-                        Unsafe.Add(ref bufRef, candidate + 1) == b1)
-                    {
-                        int len = MeasureMatchLength(ref bufRef, candidate, pos, maxLen);
-
-                        // Constraint: length-2 copies MUST only be emitted at distances 1..256.
-                        if (len > 2 || (len == 2 && dist <= HuffmanEncodeTables.MaxLength2Distance))
-                        {
-                            bestLen = len;
-                            bestDist = dist;
-                            if (bestLen >= maxLen || bestLen >= NiceMatchLength)
-                            {
-                                return;
-                            }
-
-                            bestEndByte = Unsafe.Add(ref bufRef, pos + bestLen);
-                        }
-                    }
+                    return bestDist != 0 ? PackMatch(bestLen, bestDist) : 0;
                 }
-
-                int next = prev[candidate & ChainMask];
-                if (next >= candidate)
-                {
-                    // Guard against cycle after circular slot reuse.
-                    break;
-                }
-
-                candidate = next;
             }
+
+            if (bestDist != 0)
+            {
+                // Length-2 run at distance 1 (no threshold applies below length 3).
+                return PackMatch(bestLen, bestDist);
+            }
+
+            if (threshold >= 2)
+            {
+                return 0;
+            }
+
+            // Length 2: the most recent occurrence of the pair, if within distance 256. Every
+            // position within 256 bytes has been inserted, so if the most recent occurrence is
+            // that close the low 8 bits give its distance exactly (0 meaning 256); otherwise no
+            // occurrence exists at the computed distance and the byte check rejects it.
+            uint pair = b0 | ((uint)Unsafe.Add(ref buf, q + 1) << 8);
+            int dist = ((qAbs - Unsafe.Add(ref pairs, (int)pair) - 1) & 0xFF) + 1;
+            if (dist <= qAbs &&
+                ReadUInt16LittleEndian(ref Unsafe.Add(ref buf, q - dist)) == (ushort)pair)
+            {
+                return PackMatch(2, dist);
+            }
+
+            return 0;
+        }
+
+        /// <summary>
+        /// Inserts absolute positions <c>[startAbs, endAbs)</c> into the 3-byte hash chain and the
+        /// pair table. Reads bytes up to <c>endAbs + 1</c>.
+        /// </summary>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private static void InsertRange(
+            ref byte buf,
+            int startAbs,
+            int endAbs,
+            int baseAbs,
+            ref int head3,
+            ref int chain,
+            ref byte pairs)
+        {
+            int r = startAbs - baseAbs;
+            uint v = Unsafe.Add(ref buf, r) | ((uint)Unsafe.Add(ref buf, r + 1) << 8);
+            for (int c = startAbs; c < endAbs; c++)
+            {
+                v |= (uint)Unsafe.Add(ref buf, r + 2) << 16;
+                ref int head = ref Unsafe.Add(ref head3, (int)Hash3(v));
+                Unsafe.Add(ref chain, c & ChainMask) = head;
+                head = c;
+                Unsafe.Add(ref pairs, (int)(v & 0xFFFF)) = (byte)c;
+                v >>= 8;
+                r++;
+            }
+        }
+
+        // Byte-order-explicit unaligned access. The wire format and the match finder's packed
+        // byte comparisons assume little-endian order; on little-endian hosts the JIT removes the
+        // reversal, so these compile to a single load or store.
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private static ushort ReadUInt16LittleEndian(ref byte source)
+        {
+            ushort value = Unsafe.ReadUnaligned<ushort>(ref source);
+            return BitConverter.IsLittleEndian ? value : BinaryPrimitives.ReverseEndianness(value);
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private static uint ReadUInt32LittleEndian(ref byte source)
+        {
+            uint value = Unsafe.ReadUnaligned<uint>(ref source);
+            return BitConverter.IsLittleEndian ? value : BinaryPrimitives.ReverseEndianness(value);
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private static ulong ReadUInt64LittleEndian(ref byte source)
+        {
+            ulong value = Unsafe.ReadUnaligned<ulong>(ref source);
+            return BitConverter.IsLittleEndian ? value : BinaryPrimitives.ReverseEndianness(value);
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private static void WriteUInt32LittleEndian(ref byte destination, uint value)
+        {
+            Unsafe.WriteUnaligned(
+                ref destination,
+                BitConverter.IsLittleEndian ? value : BinaryPrimitives.ReverseEndianness(value));
         }
 
         /// <summary>
@@ -723,8 +849,8 @@ namespace Blast
             // Compare 8 bytes at a time when possible.
             while (len + 8 <= maxLen)
             {
-                ulong a = Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref bufRef, srcPos + len));
-                ulong b = Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref bufRef, curPos + len));
+                ulong a = ReadUInt64LittleEndian(ref Unsafe.Add(ref bufRef, srcPos + len));
+                ulong b = ReadUInt64LittleEndian(ref Unsafe.Add(ref bufRef, curPos + len));
                 ulong diff = a ^ b;
                 if (diff != 0)
                 {
@@ -744,29 +870,23 @@ namespace Blast
 
         /// <summary>
         /// Compares the exact bit cost of emitting a copy token against emitting its bytes as
-        /// literals, preventing counterproductive short copies (for example a 2-byte match at a
-        /// far distance in ASCII mode where literals are cheaper).
+        /// ASCII-mode literals, preventing counterproductive short copies (for example a 2-byte
+        /// match at a far distance where literals are cheaper).
         /// </summary>
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         private static bool IsMatchWorthEmitting(
-            byte[] buf,
+            ref byte buf,
             int pos,
             int matchLen,
             int matchDist,
-            bool asciiMode,
             int dictBits,
-            uint[] asciiTokens,
-            uint[] copyLenTokens,
-            uint[] distHighCodes)
+            ref uint asciiTokens,
+            ref uint copyLenTokens,
+            ref uint distHighCodes)
         {
-            if (matchLen == 2 && matchDist > HuffmanEncodeTables.MaxLength2Distance)
-            {
-                return false;
-            }
-
             // Any match of length >= 4 is always cheaper than 4 literals (worst-case copy <= 30 bits;
-            // even 4 shortest ASCII spaces are 20 bits, and 4 binary literals are 36 bits).
-            // Check exact bit cost for lengths 2..4 so short matches never inflate the stream.
+            // even 4 shortest ASCII spaces are 20 bits). Check exact bit cost for lengths 2..4 so
+            // short matches never inflate the stream.
             if (matchLen > 4)
             {
                 return true;
@@ -774,64 +894,37 @@ namespace Blast
 
             int lowBits = matchLen == 2 ? 2 : dictBits;
             int high = (matchDist - 1) >> lowBits;
-            int copyBits = (int)(copyLenTokens[matchLen] >> 24)
-                + (int)(distHighCodes[high] >> 24)
+            int copyBits = (int)(Unsafe.Add(ref copyLenTokens, matchLen) >> 24)
+                + (int)(Unsafe.Add(ref distHighCodes, high) >> 24)
                 + lowBits;
 
-            int literalBits;
-            if (!asciiMode)
+            int literalBits = 0;
+            for (int i = 0; i < matchLen; i++)
             {
-                literalBits = matchLen * 9;
-            }
-            else
-            {
-                literalBits = 0;
-                for (int i = 0; i < matchLen; i++)
-                {
-                    literalBits += (int)(asciiTokens[buf[pos + i]] >> 24);
-                }
+                literalBits += (int)(Unsafe.Add(ref asciiTokens, Unsafe.Add(ref buf, pos + i)) >> 24);
             }
 
             return copyBits < literalBits;
         }
 
+        /// <summary>
+        /// Writes as many whole bytes as fit from the accumulator to the output.
+        /// </summary>
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        private void EmitCopy(
-            int length,
-            int distance,
-            int dictBits,
-            uint[] copyLenTokens,
-            uint[] distHighCodes)
+        private static void DrainBits(ref byte outRef, int outLen, ref int outPos, ref ulong bitBuffer, ref int bitCount)
         {
-            // Length token: flag bit 1 + length prefix code + extra bits (3..16 bits).
-            uint lenTok = copyLenTokens[length];
-            WriteBits(lenTok & 0x00FFFFFFu, (int)(lenTok >> 24));
-
-            // Distance token: high prefix code (2..8 bits) + low plain integer (2 bits for len 2, k bits for len >= 3).
-            int lowBits = length == 2 ? 2 : dictBits;
-            int distMinus1 = distance - 1;
-            int high = distMinus1 >> lowBits;
-            int low = distMinus1 & ((1 << lowBits) - 1);
-
-            uint distTok = distHighCodes[high];
-            int highLen = (int)(distTok >> 24);
-            uint combinedDist = (distTok & 0x00FFFFFFu) | ((uint)low << highLen);
-            WriteBits(combinedDist, highLen + lowBits);
-        }
-
-        [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        private void WriteBits(ulong bits, int count)
-        {
-            _bitBuffer |= bits << _bitCount;
-            _bitCount += count;
+            while (bitCount >= 8 && outPos < outLen)
+            {
+                Unsafe.Add(ref outRef, outPos++) = (byte)bitBuffer;
+                bitBuffer >>= 8;
+                bitCount -= 8;
+            }
         }
 
         /// <summary>
         /// Writes as many whole bytes as possible from <c>_bitBuffer</c> to <paramref name="output"/>.
-        /// Returns <c>true</c> if fewer than 8 bits remain in <c>_bitBuffer</c>.
         /// </summary>
-        [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        private bool TryDrainBitBuffer(Span<byte> output, ref int outPos)
+        private void DrainBitBuffer(Span<byte> output, ref int outPos)
         {
             int outLen = output.Length;
 
@@ -850,22 +943,6 @@ namespace Blast
                 _bitBuffer >>= 8;
                 _bitCount -= 8;
             }
-
-            return _bitCount < 8;
-        }
-
-        [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        private void DrainBitBuffer(Span<byte> output, ref int outPos)
-        {
-            _ = TryDrainBitBuffer(output, ref outPos);
-        }
-
-        [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        private static int HashPair(byte b0, byte b1)
-        {
-            // Multiply-shift mix of the 16-bit pair into 12 bits (0..4095).
-            uint pair = (uint)(b0 | (b1 << 8));
-            return (int)(((pair * 0x9E3779B1u) >> (32 - HashBits)) & HashMask);
         }
     }
 }
